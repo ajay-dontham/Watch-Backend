@@ -1,0 +1,10 @@
+# Not needed to build the image (and data/ holds uploaded videos)
+.git
+.idea
+.vscode
+target
+data
+*.md
+render.yaml
+Dockerfile
+.dockerignore

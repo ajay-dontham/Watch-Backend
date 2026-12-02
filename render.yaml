@@ -1,0 +1,74 @@
+# Render Blueprint: describes what Render creates for this backend.
+# In Render: New > Blueprint > pick this repository. Render reads this file, asks for the values
+# marked "sync: false", and creates the two services below.
+#
+# The database is not created here: the backend uses an existing PostgreSQL (for example Neon),
+# given in DB_URL / DB_USERNAME / DB_PASSWORD.
+
+services:
+  # ---- The backend (Spring Boot, built from the Dockerfile) ----
+  - type: web
+    name: watch-party-backend
+    runtime: docker
+    plan: free
+    # Ohio: next to a Neon database in us-east-2. Pick the region nearest your database.
+    region: ohio
+    healthCheckPath: /actuator/health
+    autoDeployTrigger: commit
+    envVars:
+      # -- PostgreSQL: typed into Render's dashboard, never written in this file --
+      # DB_URL looks like  jdbc:postgresql://<host>/<database>?sslmode=require
+      - key: DB_URL
+        sync: false
+      - key: DB_USERNAME
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+
+      # -- Redis: the Key Value instance below --
+      - key: REDIS_HOST
+        fromService:
+          type: keyvalue
+          name: watch-party-redis
+          property: host
+      - key: REDIS_PORT
+        fromService:
+          type: keyvalue
+          name: watch-party-redis
+          property: port
+
+      # -- Signing key for access tokens: Render makes a random Base64 256-bit key, once --
+      - key: JWT_SECRET
+        generateValue: true
+
+      # -- The frontend's address, e.g. https://watch-party.example.com (no slash at the end) --
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+
+      # -- Sign-in cookie --
+      - key: SESSION_COOKIE_SECURE
+        value: "true"
+      # None: the frontend is on another site (two *.onrender.com addresses count as two sites).
+      # Change to Lax once frontend and backend share a domain (app.example.com + api.example.com).
+      - key: SESSION_COOKIE_SAME_SITE
+        value: None
+
+      # -- Behind Render's proxy: rate limits count the visitor's address, not the proxy's --
+      - key: SERVER_FORWARD_HEADERS_STRATEGY
+        value: native
+
+      # -- /actuator/health answers UP or DOWN only, without details about the database or disk --
+      - key: MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS
+        value: never
+      - key: MANAGEMENT_ENDPOINT_HEALTH_SHOW_COMPONENTS
+        value: never
+
+  # ---- Redis (Render calls it Key Value): rooms, sessions, chat, rate limits ----
+  - type: keyvalue
+    name: watch-party-redis
+    plan: free
+    region: ohio
+    # Reachable from this account's services only, not from the internet
+    ipAllowList: []
+    # When memory is full, refuse new data instead of silently dropping rooms and sessions
+    maxmemoryPolicy: noeviction
