@@ -1,0 +1,62 @@
+package com.watchparty.backend.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+import org.springframework.boot.convert.DurationStyle;
+
+import java.time.Duration;
+
+/**
+ * How often one client may do things. Each limit is written as {@code <count>/<period>}, for example
+ * {@code 10/1m}: at most 10 times per minute.
+ * <p>
+ * Limits on signing in count per client address, because nobody is signed in yet; the others count
+ * per signed-in user or guest. Behind a reverse proxy, set {@code server.forward-headers-strategy}
+ * so the address is the visitor's and not the proxy's.
+ *
+ * @param enabled    false switches every limit off (tests do this)
+ * @param signIn     sign-in attempts, per address and also per email address tried
+ * @param signUp     accounts created
+ * @param guest      guest sessions started
+ * @param refresh    session refreshes (every page load makes one)
+ * @param createRoom rooms created
+ * @param joinRoom   rooms joined; this is also what limits guessing room codes
+ * @param setVideo   videos chosen by link
+ * @param upload     videos uploaded
+ * @param chat       chat messages sent
+ * @param playback   play, pause and seek commands (dragging the seek bar sends several a second)
+ */
+@ConfigurationProperties(prefix = "app.rate-limit")
+public record RateLimitProperties(
+        @DefaultValue("true") boolean enabled,
+        @DefaultValue("10/1m") Limit signIn,
+        @DefaultValue("5/10m") Limit signUp,
+        @DefaultValue("30/10m") Limit guest,
+        @DefaultValue("120/1m") Limit refresh,
+        @DefaultValue("10/1m") Limit createRoom,
+        @DefaultValue("30/1m") Limit joinRoom,
+        @DefaultValue("20/1m") Limit setVideo,
+        @DefaultValue("5/10m") Limit upload,
+        @DefaultValue("10/10s") Limit chat,
+        @DefaultValue("120/10s") Limit playback
+) {
+
+    /** At most {@code requests} per {@code period}. */
+    public record Limit(int requests, Duration period) {
+
+        public Limit {
+            if (requests < 1 || period == null || period.isZero() || period.isNegative()) {
+                throw new IllegalArgumentException("A rate limit needs a positive count and period");
+            }
+        }
+
+        /** Parses {@code "10/1m"}. Spring uses this to read the limits from configuration. */
+        public static Limit valueOf(String text) {
+            String[] parts = text.trim().split("/");
+            if (parts.length != 2) {
+                throw new IllegalArgumentException("Write a rate limit as <count>/<period>, for example 10/1m: " + text);
+            }
+            return new Limit(Integer.parseInt(parts[0].trim()), DurationStyle.detectAndParse(parts[1].trim()));
+        }
+    }
+}

@@ -1,0 +1,336 @@
+package com.watchparty.backend;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.messaging.simp.stomp.StompSession;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * End-to-end test of synchronized playback, video sources, chat and clock sync, plus the CORS
+ * rules a browser frontend depends on. Needs the local PostgreSQL and Redis; uses Redis database 14.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "app.rate-limit.enabled=false",
+        "spring.data.redis.database=14"
+})
+class RoomPlaybackIntegrationTest extends AbstractRoomIntegrationTest {
+
+    private static final String VIDEO_URL = "https://cdn.example.com/movies/big-buck-bunny.mp4";
+
+    @Autowired
+    private StringRedisTemplate redis;
+
+    @Test
+    void choosingAVideoAndPlaybackCommandsAreSynchronizedForEveryone() throws Exception {
+        Guest host = guest("Host");
+        Guest member = guest("Member");
+        String code = createRoom(host.token());
+        joinRoom(member.token(), code);
+
+        StompSession hostSession = connect(host.token(), code);
+        StompSession memberSession = connect(member.token(), code);
+        BlockingQueue<Map<String, Object>> hostView = subscribeJson(hostSession, playbackTopic(code));
+        BlockingQueue<Map<String, Object>> memberView = subscribeJson(memberSession, playbackTopic(code));
+
+        // The host chooses a video: everyone gets it, paused at the start
+        put("/api/rooms/" + code + "/video", host.token(), Map.of("url", VIDEO_URL, "title", "Big Buck Bunny"));
+        for (BlockingQueue<Map<String, Object>> view : List.of(hostView, memberView)) {
+            Map<String, Object> state = await(view);
+            assertThat(source(state)).containsEntry("type", "DIRECT_URL").containsEntry("url", VIDEO_URL)
+                    .containsEntry("title", "Big Buck Bunny");
+            assertThat(state).containsEntry("playing", false);
+            assertThat(number(state, "positionMs")).isZero();
+            assertThat(number(state, "version")).isEqualTo(1);
+        }
+
+        // A member presses play at 0:12
+        long before = System.currentTimeMillis();
+        memberSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 12_000));
+        for (BlockingQueue<Map<String, Object>> view : List.of(hostView, memberView)) {
+            Map<String, Object> state = await(view);
+            assertThat(state).containsEntry("playing", true).containsEntry("updatedBy", member.id());
+            assertThat(number(state, "positionMs")).isEqualTo(12_000);
+            assertThat(number(state, "version")).isEqualTo(2);
+            assertThat(number(state, "updatedAt")).isBetween(before, System.currentTimeMillis());
+            assertThat(number(state, "serverTime")).isGreaterThanOrEqualTo(number(state, "updatedAt"));
+            assertThat(source(state)).containsEntry("url", VIDEO_URL); // every message is the complete state
+        }
+
+        // The host seeks to 1:30 at 1.5x speed
+        hostSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 90_000, "playbackRate", 1.5));
+        Map<String, Object> afterSeek = await(memberView);
+        assertThat(afterSeek).containsEntry("playing", true).containsEntry("playbackRate", 1.5)
+                .containsEntry("updatedBy", host.id());
+        assertThat(number(afterSeek, "positionMs")).isEqualTo(90_000);
+        assertThat(number(afterSeek, "version")).isEqualTo(3);
+
+        // The host pauses; leaving the speed out keeps it
+        hostSession.send(playbackDestination(code), Map.of("playing", false, "positionMs", 95_250));
+        Map<String, Object> afterPause = await(memberView);
+        assertThat(afterPause).containsEntry("playing", false).containsEntry("playbackRate", 1.5);
+        assertThat(number(afterPause, "positionMs")).isEqualTo(95_250);
+        assertThat(number(afterPause, "version")).isEqualTo(4);
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void someoneWhoJoinsLateStartsInSync() throws Exception {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        StompSession hostSession = connect(host.token(), code);
+        BlockingQueue<Map<String, Object>> hostView = subscribeJson(hostSession, playbackTopic(code));
+
+        put("/api/rooms/" + code + "/video", host.token(), Map.of("url", VIDEO_URL));
+        await(hostView);
+        hostSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 30_000));
+        await(hostView);
+
+        // The join response already contains the current state...
+        Guest late = guest("Late");
+        Map<String, Object> playback = map(joinRoom(late.token(), code).get("playback"));
+        assertThat(playback).containsEntry("playing", true);
+        assertThat(number(playback, "positionMs")).isEqualTo(30_000);
+        assertThat(number(playback, "version")).isEqualTo(2);
+        assertThat(number(playback, "serverTime")).isGreaterThanOrEqualTo(number(playback, "updatedAt"));
+        assertThat(source(playback)).containsEntry("url", VIDEO_URL);
+
+        // ...and so does the snapshot a client gets when it (re)connects
+        Map<String, Object> snapshot = await(subscribeJson(connect(late.token(), code), playbackDestination(code)));
+        assertThat(snapshot).containsEntry("playing", true);
+        assertThat(number(snapshot, "version")).isEqualTo(2);
+
+        assertThat(getRoom(late.token(), code)).containsEntry("playbackControl", "EVERYONE");
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void roomWithoutAVideoHasAnEmptyStateAndRejectsPlaybackCommands() throws Exception {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        StompSession session = connect(host.token(), code);
+        BlockingQueue<Map<String, Object>> errors = subscribeJson(session, "/user/queue/errors");
+
+        Map<String, Object> snapshot = await(subscribeJson(session, playbackDestination(code)));
+        assertThat(snapshot).doesNotContainKey("source").containsEntry("playing", false);
+        assertThat(number(snapshot, "version")).isZero();
+
+        session.send(playbackDestination(code), Map.of("playing", true, "positionMs", 0));
+        assertThat(await(errors)).containsEntry("message", "Choose a video first");
+
+        // Malformed commands are rejected too
+        session.send(playbackDestination(code), Map.of("playing", true, "positionMs", -5));
+        assertThat((String) await(errors).get("message")).contains("positionMs");
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void hostOnlyRoomsLetOnlyTheHostControlPlayback() throws Exception {
+        Guest host = guest("Host");
+        Guest member = guest("Member");
+        String code = createRoom(host.token(), Map.of("name", "Movie night", "playbackControl", "HOST_ONLY"));
+        joinRoom(member.token(), code);
+
+        StompSession hostSession = connect(host.token(), code);
+        StompSession memberSession = connect(member.token(), code);
+        BlockingQueue<Map<String, Object>> hostView = subscribeJson(hostSession, playbackTopic(code));
+        BlockingQueue<Map<String, Object>> memberErrors = subscribeJson(memberSession, "/user/queue/errors");
+
+        Map<String, String> video = Map.of("url", VIDEO_URL);
+        assertThat(exchange(HttpMethod.PUT, "/api/rooms/" + code + "/video", member.token(), video).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+
+        put("/api/rooms/" + code + "/video", host.token(), video);
+        assertThat(number(await(hostView), "version")).isEqualTo(1);
+
+        memberSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 5_000));
+        assertThat((String) await(memberErrors).get("message")).contains("Only the host");
+        assertNoMessage(hostView, Duration.ofMillis(500)); // nothing changed for anyone
+
+        hostSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 5_000));
+        assertThat(number(await(hostView), "version")).isEqualTo(2);
+
+        assertThat(getRoom(member.token(), code)).containsEntry("playbackControl", "HOST_ONLY");
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void youTubeLinksAreRecognizedAndUnusableLinksRejected() {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        String videoPath = "/api/rooms/" + code + "/video";
+
+        Map<String, Object> state = put(videoPath, host.token(), Map.of("url", "https://youtu.be/dQw4w9WgXcQ?t=42"));
+        assertThat(source(state)).containsEntry("type", "YOUTUBE").containsEntry("videoId", "dQw4w9WgXcQ")
+                .containsEntry("url", "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        for (String unusable : List.of("ftp://example.com/video.mp4", "javascript:alert(1)", "not a url",
+                "https://www.youtube.com/feed/trending", "   ")) {
+            assertThat(exchange(HttpMethod.PUT, videoPath, host.token(), Map.of("url", unusable)).getStatusCode())
+                    .as(unusable).isEqualTo(HttpStatus.BAD_REQUEST);
+        }
+
+        Map<String, String> video = Map.of("url", VIDEO_URL);
+        assertThat(exchange(HttpMethod.PUT, videoPath, guestToken("Outsider"), video).getStatusCode())
+                .as("not a member").isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(exchange(HttpMethod.PUT, "/api/rooms/ZZZZZZ/video", host.token(), video).getStatusCode())
+                .as("unknown room").isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(exchange(HttpMethod.PUT, videoPath, null, video).getStatusCode())
+                .as("no token").isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void chatMessagesAreBroadcastAndKeptForLateJoiners() throws Exception {
+        Guest host = guest("Host");
+        Guest member = guest("Member");
+        String code = createRoom(host.token());
+        joinRoom(member.token(), code);
+
+        StompSession hostSession = connect(host.token(), code);
+        StompSession memberSession = connect(member.token(), code);
+        BlockingQueue<Map<String, Object>> hostChat = subscribeJson(hostSession, "/topic/rooms/" + code + "/chat");
+        BlockingQueue<Map<String, Object>> memberErrors = subscribeJson(memberSession, "/user/queue/errors");
+
+        memberSession.send(chatDestination(code), Map.of("text", "  hello everyone  "));
+        Map<String, Object> message = await(hostChat);
+        assertThat(message).containsEntry("text", "hello everyone").containsEntry("senderName", "Member")
+                .containsEntry("senderId", member.id()).containsKeys("id", "sentAt");
+
+        memberSession.send(chatDestination(code), Map.of("text", "   "));
+        assertThat((String) await(memberErrors).get("message")).contains("empty");
+        memberSession.send(chatDestination(code), Map.of("text", "x".repeat(501)));
+        assertThat((String) await(memberErrors).get("message")).contains("500");
+        assertNoMessage(hostChat, Duration.ofMillis(500));
+
+        hostSession.send(chatDestination(code), Map.of("text", "welcome!"));
+        await(hostChat);
+
+        Guest late = guest("Late");
+        joinRoom(late.token(), code);
+        List<Map<String, Object>> history = await(subscribeJsonList(connect(late.token(), code), chatDestination(code)));
+        assertThat(history).extracting(m -> m.get("text")).containsExactly("hello everyone", "welcome!");
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void clientsCanMeasureTheirClockOffset() throws Exception {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        StompSession session = connect(host.token(), code);
+        BlockingQueue<Map<String, Object>> replies = subscribeJson(session, "/user/queue/time");
+
+        long clientTime = System.currentTimeMillis();
+        session.send("/app/rooms/" + code + "/time", Map.of("clientTime", clientTime));
+
+        Map<String, Object> reply = await(replies);
+        assertThat(number(reply, "clientTime")).isEqualTo(clientTime);
+        assertThat(number(reply, "serverTime")).isBetween(clientTime, System.currentTimeMillis());
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void clientsCannotPublishToTopicsOrMessageOtherRooms() throws Exception {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        String otherCode = createRoom(guestToken("Other host"));
+
+        // Faking a playback state by sending straight to the topic gets the client disconnected
+        StompSession forger = connect(host.token(), code);
+        forger.send(playbackTopic(code), Map.of("playing", true, "positionMs", 0, "version", 999));
+        awaitDisconnected(forger);
+
+        StompSession intruder = connect(host.token(), code);
+        intruder.send(chatDestination(otherCode), Map.of("text", "hi"));
+        awaitDisconnected(intruder);
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void closingARoomRemovesItsPlaybackStateAndChat() throws Exception {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        StompSession session = connect(host.token(), code);
+        BlockingQueue<Map<String, Object>> chat = subscribeJson(session, "/topic/rooms/" + code + "/chat");
+
+        put("/api/rooms/" + code + "/video", host.token(), Map.of("url", VIDEO_URL));
+        session.send(chatDestination(code), Map.of("text", "bye"));
+        await(chat);
+        // room, participants, sessions, host-sessions, playback, chat
+        assertThat(redis.keys("room:{" + code + "}*")).hasSize(6);
+
+        leaveRoom(host.token(), code);
+
+        assertThat(redis.keys("room:{" + code + "}*")).isEmpty();
+    }
+
+    @Test
+    void browserFrontendsOnAllowedOriginsCanCallTheApi() {
+        String frontend = "http://localhost:5173";
+
+        ResponseEntity<Void> preflight = http.method(HttpMethod.OPTIONS).uri("/api/rooms")
+                .header("Origin", frontend)
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "authorization,content-type")
+                .retrieve().onStatus(status -> true, (request, response) -> { }).toBodilessEntity();
+        assertThat(preflight.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(preflight.getHeaders().getAccessControlAllowOrigin()).isEqualTo(frontend);
+        assertThat(preflight.getHeaders().getAccessControlAllowHeaders())
+                .anyMatch(header -> header.equalsIgnoreCase("authorization"));
+
+        ResponseEntity<Void> actual = http.post().uri("/api/auth/guest")
+                .header("Origin", frontend)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("displayName", "Browser user"))
+                .retrieve().toBodilessEntity();
+        assertThat(actual.getHeaders().getAccessControlAllowOrigin()).isEqualTo(frontend);
+
+        ResponseEntity<Void> foreign = http.method(HttpMethod.OPTIONS).uri("/api/rooms")
+                .header("Origin", "https://evil.example")
+                .header("Access-Control-Request-Method", "POST")
+                .retrieve().onStatus(status -> true, (request, response) -> { }).toBodilessEntity();
+        assertThat(foreign.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    private static String playbackTopic(String code) {
+        return "/topic/rooms/" + code + "/playback";
+    }
+
+    private static String playbackDestination(String code) {
+        return "/app/rooms/" + code + "/playback";
+    }
+
+    private static String chatDestination(String code) {
+        return "/app/rooms/" + code + "/chat";
+    }
+
+    private static long number(Map<String, Object> json, String field) {
+        return ((Number) json.get(field)).longValue();
+    }
+
+    private static Map<String, Object> source(Map<String, Object> playbackState) {
+        return map(playbackState.get("source"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> map(Object json) {
+        return (Map<String, Object>) json;
+    }
+}
