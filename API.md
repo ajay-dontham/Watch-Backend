@@ -3,6 +3,8 @@
 Everything a frontend needs: REST for accounts and rooms, one WebSocket per room for everything live.
 
 - Base URL (dev): `http://localhost:8080`
+- Opening the base URL itself (`GET /`) needs no sign-in and answers
+  `{"service": "Watch Party backend", "status": "running", "health": "/actuator/health"}`.
 - All request and response bodies are JSON.
 - Errors are JSON problem details: `{"status": 409, "title": "Conflict", "detail": "Room is full"}`.
 - Doing something too often is answered with `429` and a `Retry-After` header (see section 5).
