@@ -6,6 +6,7 @@ import org.springframework.core.io.Resource;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -25,6 +26,9 @@ public interface VideoStorage {
     boolean hasSpaceFor(long bytes);
 
     void store(String roomCode, UUID videoId, VideoFileFormat format, MultipartFile file) throws IOException;
+
+    /** Stores a file that was assembled from uploaded chunks, exactly as it was received. */
+    void store(String roomCode, UUID videoId, VideoFileFormat format, Path source) throws IOException;
 
     Optional<StoredVideo> find(String roomCode, UUID videoId);
 

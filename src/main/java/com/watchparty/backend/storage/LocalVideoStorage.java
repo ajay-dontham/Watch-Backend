@@ -65,6 +65,14 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
+    public void store(String roomCode, UUID videoId, VideoFileFormat format, Path source) throws IOException {
+        Path roomDir = Files.createDirectories(roomDir(roomCode));
+        // The chunks arrived over HTTP and were assembled into a file: move it into place
+        // (Files.move is a move when possible, a copy otherwise - no second read of the same data)
+        Files.move(source, roomDir.resolve(fileName(videoId, format)));
+    }
+
+    @Override
     public Optional<StoredVideo> find(String roomCode, UUID videoId) {
         Path roomDir = roomDir(roomCode);
         for (VideoFileFormat format : VideoFileFormat.values()) {

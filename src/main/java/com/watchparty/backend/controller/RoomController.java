@@ -3,6 +3,10 @@ package com.watchparty.backend.controller;
 import com.watchparty.backend.dto.CreateRoomRequest;
 import com.watchparty.backend.dto.RoomResponse;
 import com.watchparty.backend.dto.SetVideoRequest;
+import com.watchparty.backend.dto.UploadChunkResponse;
+import com.watchparty.backend.dto.UploadInitRequest;
+import com.watchparty.backend.dto.UploadInitResponse;
+import com.watchparty.backend.dto.UploadStatusResponse;
 import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.security.UserPrincipal;
 import com.watchparty.backend.service.PlaybackService;
@@ -28,6 +32,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartHttpServletRequest;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.UUID;
@@ -101,6 +106,48 @@ public class RoomController {
                 "You are uploading videos too quickly.");
         String roomCode = playbackService.authorizeUpload(principal, code, request.getContentLengthLong());
         return playbackService.uploadVideo(principal, roomCode, request.getFile("file"), request.getParameter("title"));
+    }
+
+    /**
+     * Starts a chunked upload of a video (the client then sends the file in pieces and the server
+     * assembles them when the last one arrived). The permission check comes first, so an upload that
+     * is not allowed is never started.
+     */
+    @PostMapping(path = "/{code}/video/upload/init", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public UploadInitResponse initUpload(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                                        @Valid @RequestBody UploadInitRequest request) {
+        rateLimiter.check(rateLimiter.limits().upload(), "upload", principal.id(),
+                "You are uploading videos too quickly.");
+        return playbackService.initUpload(principal, code, request);
+    }
+
+    /** Status of an in-progress chunked upload (which chunks arrived), so a client can resume. */
+    @GetMapping("/{code}/video/upload/{uploadId}")
+    public UploadStatusResponse uploadStatus(@AuthenticationPrincipal UserPrincipal principal,
+                                             @PathVariable String code, @PathVariable String uploadId) {
+        return playbackService.uploadStatus(uploadId, principal);
+    }
+
+    /**
+     * Receives one chunk of a chunked upload (multipart field "file" with the chunk's bytes, field
+     * "index" its 0-based position in the file).
+     */
+    @PostMapping(path = "/{code}/video/upload/chunks/{uploadId}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public UploadChunkResponse uploadChunk(@AuthenticationPrincipal UserPrincipal principal,
+                                           @PathVariable String code, @PathVariable String uploadId,
+                                           MultipartHttpServletRequest request) throws IOException {
+        String indexValue = request.getParameter("index");
+        org.springframework.web.multipart.MultipartFile file = request.getFile("file");
+        if (indexValue == null || file == null) {
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "Missing upload chunk");
+        }
+        final int index;
+        try {
+            index = Integer.parseInt(indexValue);
+        } catch (NumberFormatException e) {
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid chunk index");
+        }
+        return playbackService.uploadChunk(uploadId, principal, index, file.getBytes());
     }
 
     /**

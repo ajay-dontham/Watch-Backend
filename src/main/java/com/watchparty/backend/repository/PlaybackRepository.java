@@ -51,12 +51,19 @@ public class PlaybackRepository {
             return redis.call('HGETALL', KEYS[2])
             """, List.class);
 
-    // KEYS: room, playback | ARGV: playing (1/0), positionMillis, rate ('' keeps the current one), nowMillis, actorId
-    // Returns the new state, or {} if the room is gone or has no video yet
+    // KEYS: room, playback | ARGV: playing (1/0), positionMillis, rate ('' keeps the current one), nowMillis, actorId, expectedVersion (''
+    //        for a client that did not send one, which means: always apply)
+    // Returns the new state, or {} if the room is gone or has no video yet. A command from an older
+    // version than the room is at is stale and is not applied: it is answered with the current state
+    // so a late or duplicated event cannot override what the room already did.
     @SuppressWarnings("rawtypes")
     private static final RedisScript<List> UPDATE_PLAYBACK = RedisScript.of("""
             if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('HEXISTS', KEYS[2], 'url') == 0 then
               return {}
+            end
+            local version = tonumber(redis.call('HGET', KEYS[2], 'version')) or 0
+            if ARGV[6] ~= '' and tonumber(ARGV[6]) < version then
+              return redis.call('HGETALL', KEYS[2])
             end
             redis.call('HINCRBY', KEYS[2], 'version', 1)
             redis.call('HSET', KEYS[2],
@@ -86,15 +93,21 @@ public class PlaybackRepository {
         return toState(toMap(result), now);
     }
 
-    /** Applies a play/pause/seek. Empty if the room no longer exists or no video has been selected. */
+    /**
+     * Applies a play/pause/seek. Empty if the room no longer exists or no video has been selected;
+     * a stale command is answered with the current state instead of being applied.
+     *
+     * @param expectedVersion the client's version of the state it acted from, or null to apply anyway
+     */
     public Optional<PlaybackState> update(String code, boolean playing, long positionMs, Double playbackRate,
-                                          UUID actorId, long now) {
+                                          UUID actorId, long now, Long expectedVersion) {
         List<?> result = redis.execute(UPDATE_PLAYBACK, keys(code),
                 playing ? "1" : "0",
                 String.valueOf(positionMs),
                 playbackRate == null ? "" : playbackRate.toString(),
                 String.valueOf(now),
-                actorId.toString());
+                actorId.toString(),
+                expectedVersion == null ? "" : String.valueOf(expectedVersion));
         return toState(toMap(result), now);
     }
 

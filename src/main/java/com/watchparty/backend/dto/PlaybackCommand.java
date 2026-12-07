@@ -16,6 +16,8 @@ import jakarta.validation.constraints.PositiveOrZero;
  * </ul>
  *
  * @param playbackRate optional; omitted keeps the current speed
+ * @param version the client's {@code version} field of the state it last saw; a command from an older
+ *                version is stale and refused, so a late play/pause/seek cannot override a newer state
  */
 public record PlaybackCommand(
 
@@ -23,6 +25,8 @@ public record PlaybackCommand(
 
         @NotNull @PositiveOrZero Long positionMs,
 
-        @DecimalMin("0.25") @DecimalMax("4.0") Double playbackRate
+        @DecimalMin("0.25") @DecimalMax("4.0") Double playbackRate,
+
+        Long version
 ) {
 }
