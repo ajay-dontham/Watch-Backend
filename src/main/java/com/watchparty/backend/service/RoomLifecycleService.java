@@ -15,6 +15,7 @@ import com.watchparty.backend.websocket.WebSocketSessionRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.socket.CloseStatus;
@@ -94,8 +95,15 @@ public class RoomLifecycleService implements SmartInitializingSingleton {
      */
     @Override
     public void afterSingletonsInstantiated() {
-        forgetConnectionsOfPreviousProcess();
+        if (forgetConnectionsAtStartup) {
+            forgetConnectionsOfPreviousProcess();
+        }
     }
+
+    // Off only for the Docker image's training run (see the Dockerfile), which starts the
+    // application without Redis to record the classes it loads
+    @Value("${app.startup.forget-connections:true}")
+    private boolean forgetConnectionsAtStartup;
 
     /**
      * Connections recorded in Redis belong to a server process. After a restart none of them exist
