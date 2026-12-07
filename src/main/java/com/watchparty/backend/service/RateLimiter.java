@@ -36,6 +36,20 @@ public class RateLimiter {
             return 0
             """, Long.class);
 
+    // KEYS: counter | ARGV: limit
+    // Counts nothing. Returns 0 if the limit is not used up, otherwise the milliseconds until the period ends
+    private static final RedisScript<Long> PEEK = RedisScript.of("""
+            local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+            if count < tonumber(ARGV[1]) then
+              return 0
+            end
+            local remaining = redis.call('PTTL', KEYS[1])
+            if remaining < 1 then
+              return 1
+            end
+            return remaining
+            """, Long.class);
+
     private final StringRedisTemplate redis;
     private final RateLimitProperties properties;
 
@@ -61,6 +75,21 @@ public class RateLimiter {
         }
         Long waitMillis = redis.execute(COUNT, List.of("ratelimit:" + action + ":" + subject),
                 String.valueOf(limit.requests()), String.valueOf(limit.period().toMillis()));
+        if (waitMillis != null && waitMillis > 0) {
+            throw new RateLimitExceededException(tooMany, Duration.ofMillis(waitMillis));
+        }
+    }
+
+    /**
+     * Throws if the limit is already used up, without counting anything. For limits that count
+     * only failures (see {@link #check}), checked before trying again.
+     */
+    public void ensureNotUsedUp(Limit limit, String action, Object subject, String tooMany) {
+        if (!properties.enabled()) {
+            return;
+        }
+        Long waitMillis = redis.execute(PEEK, List.of("ratelimit:" + action + ":" + subject),
+                String.valueOf(limit.requests()));
         if (waitMillis != null && waitMillis > 0) {
             throw new RateLimitExceededException(tooMany, Duration.ofMillis(waitMillis));
         }

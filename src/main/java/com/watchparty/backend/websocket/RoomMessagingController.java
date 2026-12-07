@@ -5,6 +5,7 @@ import com.watchparty.backend.dto.PlaybackCommand;
 import com.watchparty.backend.dto.SocketError;
 import com.watchparty.backend.dto.TimeSync;
 import com.watchparty.backend.exception.RateLimitExceededException;
+import com.watchparty.backend.exception.RoomActionRefusedException;
 import com.watchparty.backend.model.ChatMessage;
 import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.service.ChatService;
@@ -89,20 +90,33 @@ public class RoomMessagingController {
         return new TimeSync.Response(request.clientTime(), System.currentTimeMillis());
     }
 
+    /**
+     * Tells the sender why their message was rejected, and which destination it was sent to. Only
+     * messages written for people are passed on; anything unexpected gets a generic message, so
+     * internal details never reach a client.
+     */
     @MessageExceptionHandler
     @SendToUser(value = "/queue/errors", broadcast = false)
-    public SocketError handleError(Exception exception) {
-        if (exception instanceof AccessDeniedException || exception instanceof IllegalStateException) {
-            return new SocketError(exception.getMessage());
+    public SocketError handleError(Exception exception, SimpMessageHeaderAccessor headers) {
+        return new SocketError(messageFor(exception), headers.getDestination());
+    }
+
+    private static String messageFor(Exception exception) {
+        if (exception instanceof AccessDeniedException || exception instanceof RoomActionRefusedException) {
+            return exception.getMessage();
         }
         if (exception instanceof RateLimitExceededException tooMany) {
-            return new SocketError(tooMany.getReason());
+            return tooMany.getReason();
         }
         if (exception instanceof MethodArgumentNotValidException invalid) {
-            return new SocketError(validationMessage(invalid));
+            return validationMessage(invalid);
+        }
+        if (exception instanceof org.springframework.messaging.converter.MessageConversionException) {
+            log.debug("Unreadable WebSocket message", exception); // a client's mistake, not ours
+            return "The message could not be read";
         }
         log.warn("Could not handle a WebSocket message", exception);
-        return new SocketError("The message could not be processed");
+        return "The message could not be processed";
     }
 
     private static RoomConnection connection(SimpMessageHeaderAccessor headers) {

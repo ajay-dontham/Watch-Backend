@@ -1,125 +1,246 @@
 package com.watchparty.backend.service;
 
+import com.watchparty.backend.dto.UploadChunkResponse;
+import com.watchparty.backend.dto.UploadStatusResponse;
+import com.watchparty.backend.storage.VideoStorage.SpaceReservation;
+
+import org.springframework.web.server.ResponseStatusException;
+
+import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.BitSet;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.IntStream;
 
 /**
- * One in-progress chunked upload: the parts of a video that have arrived so far, in a temporary
- * folder of the upload directory. An upload moves from here to the room's video folder once every
- * chunk has arrived and the file has been assembled.
+ * One chunked upload: which chunks arrived, and what became of it. Thread-safe.
+ * <p>
+ * Chunks are written straight into one part file, each at its own position, while holding the
+ * {@link #fileLock}'s read lock (several at once). Finishing the upload, and deleting the part
+ * file, take the write lock, so they never happen while a chunk is still being written.
+ * <p>
+ * A finished upload (stored, or refused) remembers its answer for a while, so a client that did
+ * not get the answer to its last chunk, and sends it again, gets the same answer.
  */
-public final class UploadSession {
+final class UploadSession {
 
-    public final String uploadId;
-    public final String roomCode;
-    public final String filename;
-    public final String title;
-    public final long size;
-    public final long chunkSize;
-    public final int chunkCount;
-    public final Instant createdAt;
-    private Instant lastActivityAt;
-    public final UUID ownerId;
+    enum State { RECEIVING, FINISHING, COMPLETED, FAILED }
 
-    private final Set<Integer> receivedIndexes = new HashSet<>();
+    final ReentrantReadWriteLock fileLock = new ReentrantReadWriteLock();
+
+    private final String uploadId;
+    private final String roomCode;
+    private final UUID ownerId;
+    private final String filename;
+    private final String title;
+    private final long size;
+    private final long chunkSize;
+    private final int chunkCount;
+    private final Path partFile;
+    private final SpaceReservation reservation;
+
+    private final BitSet received = new BitSet();
     private long receivedBytes;
+    private int chunksInFlight;
+    private State state = State.RECEIVING;
+    private Instant lastActivityAt;
+    private Instant finishedAt;
+    private UploadChunkResponse result;
+    private ResponseStatusException failure;
+    private boolean partFileReleased;
 
-    public UploadSession(String uploadId, String roomCode, String filename, String title, long size,
-                         long chunkSize, int chunkCount, UUID ownerId) {
+    UploadSession(String uploadId, String roomCode, UUID ownerId, String filename, String title, long size,
+                  long chunkSize, Path partFile, SpaceReservation reservation, Instant now) {
         this.uploadId = uploadId;
         this.roomCode = roomCode;
+        this.ownerId = ownerId;
         this.filename = filename;
         this.title = title;
         this.size = size;
         this.chunkSize = chunkSize;
-        this.chunkCount = chunkCount;
-        this.ownerId = ownerId;
-        this.createdAt = Instant.now();
-        this.lastActivityAt = this.createdAt;
+        this.chunkCount = (int) ((size + chunkSize - 1) / chunkSize);
+        this.partFile = partFile;
+        this.reservation = reservation;
+        this.lastActivityAt = now;
     }
 
-    public String uploadId() {
+    String uploadId() {
         return uploadId;
     }
 
-    public String roomCode() {
+    String roomCode() {
         return roomCode;
     }
 
-    public String filename() {
-        return filename;
-    }
-
-    public String title() {
-        return title;
-    }
-
-    public long size() {
-        return size;
-    }
-
-    public long chunkSize() {
-        return chunkSize;
-    }
-
-    public int chunkCount() {
-        return chunkCount;
-    }
-
-    /** How many chunks have arrived, and how many bytes of the file that is. */
-    public synchronized int receivedChunks() {
-        return receivedIndexes.size();
-    }
-
-    public synchronized long receivedBytes() {
-        return receivedBytes;
-    }
-
-    /** Indexes of chunks already received (sorted), so a client can resume after a drop. */
-    public synchronized List<Integer> receivedIndexes() {
-        List<Integer> indexes = new ArrayList<>(receivedIndexes);
-        indexes.sort(Integer::compareTo);
-        return indexes;
-    }
-
-    public synchronized boolean hasChunk(int index) {
-        return receivedIndexes.contains(index);
-    }
-
-    public Instant createdAt() {
-        return createdAt;
-    }
-
-    public Instant lastActivityAt() {
-        return lastActivityAt;
-    }
-
-    public UUID ownerId() {
+    UUID ownerId() {
         return ownerId;
     }
 
-    /** Records one arrived chunk; returns true while the upload is complete. */
-    public synchronized boolean receive(int index, long bytes, Instant now) {
-        if (index < 0 || index >= chunkCount) {
-            throw new IllegalArgumentException("Chunk " + index + " is out of range for a file of " + chunkCount + " chunks");
-        }
-        if (!receivedIndexes.add(index)) {
-            return false; // the same chunk twice: nothing new arrived
-        }
-        receivedBytes += bytes;
-        lastActivityAt = now;
-        return receivedIndexes.size() == chunkCount;
+    String filename() {
+        return filename;
     }
 
-    /** The size the chunk at {@code index} must have had. */
-    public long expectedBytes(int index) {
-        if (index < chunkCount - 1) {
-            return Math.min(chunkSize, size - index * chunkSize);
+    String title() {
+        return title;
+    }
+
+    long size() {
+        return size;
+    }
+
+    long chunkSize() {
+        return chunkSize;
+    }
+
+    int chunkCount() {
+        return chunkCount;
+    }
+
+    Path partFile() {
+        return partFile;
+    }
+
+    /** Where chunk {@code index} starts in the file. */
+    long offsetOf(int index) {
+        return index * chunkSize;
+    }
+
+    /** How long chunk {@code index} must be: {@code chunkSize}, except for the last one. */
+    long expectedBytes(int index) {
+        return index == chunkCount - 1 ? size - offsetOf(index) : chunkSize;
+    }
+
+    synchronized State state() {
+        return state;
+    }
+
+    synchronized boolean isReceiving() {
+        return state == State.RECEIVING;
+    }
+
+    synchronized boolean hasChunk(int index) {
+        return received.get(index);
+    }
+
+    synchronized Instant lastActivityAt() {
+        return lastActivityAt;
+    }
+
+    synchronized Instant finishedAt() {
+        return finishedAt;
+    }
+
+    /** Takes one of the places for chunks arriving at the same time; false if they are all taken. */
+    synchronized boolean tryBeginChunk(int maxInFlight, Instant now) {
+        if (chunksInFlight >= maxInFlight) {
+            return false;
         }
-        return size - (chunkCount - 1L) * chunkSize;
+        chunksInFlight += 1;
+        lastActivityAt = now;
+        return true;
+    }
+
+    synchronized void endChunk(Instant now) {
+        chunksInFlight -= 1;
+        lastActivityAt = now;
+    }
+
+    /**
+     * Records that a chunk was written. True for exactly one call: the one that made the file whole
+     * (the session then moves to {@link State#FINISHING}). A chunk that already arrived counts once.
+     */
+    synchronized boolean receive(int index, Instant now) {
+        lastActivityAt = now;
+        if (state != State.RECEIVING || received.get(index)) {
+            return false;
+        }
+        received.set(index);
+        receivedBytes += expectedBytes(index);
+        if (received.cardinality() == chunkCount) {
+            state = State.FINISHING;
+            return true;
+        }
+        return false;
+    }
+
+    synchronized void complete(UploadChunkResponse answer, Instant now) {
+        state = State.COMPLETED;
+        result = answer;
+        finishedAt = now;
+    }
+
+    synchronized void fail(ResponseStatusException refusal, Instant now) {
+        state = State.FAILED;
+        failure = refusal;
+        finishedAt = now;
+    }
+
+    /**
+     * The answer of a finished upload, or null while it is still receiving. A refused upload throws
+     * the refusal again.
+     */
+    synchronized UploadChunkResponse finishedAnswer() {
+        if (state == State.FAILED) {
+            throw failure;
+        }
+        return state == State.COMPLETED ? result : null;
+    }
+
+    /** The answer to a chunk while the upload is not complete yet. */
+    synchronized UploadChunkResponse progress(int index) {
+        return new UploadChunkResponse(index, received.cardinality(), receivedBytes, null);
+    }
+
+    synchronized UploadStatusResponse status() {
+        List<Integer> indexes = IntStream.range(0, chunkCount).filter(received::get).boxed().toList();
+        return new UploadStatusResponse(uploadId, size, chunkSize, chunkCount, received.cardinality(),
+                receivedBytes, indexes, state == State.COMPLETED, result == null ? null : result.playback());
+    }
+
+    /**
+     * Gives back the disk space and deletes the part file, unless that already happened. Waits a
+     * moment for chunks still being written; if they do not finish, returns false and the periodic
+     * cleanup tries again.
+     */
+    boolean releaseFile(java.util.function.Predicate<Path> deletePartFile, long waitMillis) {
+        boolean locked;
+        try {
+            locked = fileLock.writeLock().tryLock(waitMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (!locked) {
+            return false;
+        }
+        try {
+            synchronized (this) {
+                if (partFileReleased) {
+                    return true;
+                }
+            }
+            reservation.close();
+            if (!deletePartFile.test(partFile)) {
+                return false;
+            }
+            synchronized (this) {
+                partFileReleased = true;
+            }
+            return true;
+        } finally {
+            fileLock.writeLock().unlock();
+        }
+    }
+
+    /** The part file became the stored video: nothing to delete any more, and its space is in use. */
+    synchronized void partFileStored() {
+        reservation.close();
+        partFileReleased = true;
+    }
+
+    synchronized boolean partFileReleased() {
+        return partFileReleased;
     }
 }

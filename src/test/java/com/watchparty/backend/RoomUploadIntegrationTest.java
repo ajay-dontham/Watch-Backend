@@ -196,6 +196,37 @@ class RoomUploadIntegrationTest extends AbstractRoomIntegrationTest {
     // ---- helpers ------------------------------------------------------------------------
 
     /** Pseudo-random bytes that start like a real video container. */
+    @Test
+    void aRangePastTheEndIsRefusedWithoutSendingTheFile() {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        byte[] video = video(MP4_HEADER, 300_000);
+        String url = url(upload(host.token(), code, "clip.mp4", video, null));
+
+        ResponseEntity<byte[]> pastTheEnd = download(url, "bytes=300000-");
+        assertThat(pastTheEnd.getStatusCode()).isEqualTo(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
+        assertThat(pastTheEnd.getHeaders().getFirst("Content-Range")).isEqualTo("bytes */300000");
+        assertThat(pastTheEnd.getBody()).as("no body").isNullOrEmpty();
+
+        // The last byte is still served
+        ResponseEntity<byte[]> lastByte = download(url, "bytes=299999-");
+        assertThat(lastByte.getStatusCode()).isEqualTo(HttpStatus.PARTIAL_CONTENT);
+        assertThat(lastByte.getBody()).containsExactly(video[299_999]);
+    }
+
+    @Test
+    void headRequestsGetTheHeadersOfTheVideoWithoutItsBytes() {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        String url = url(upload(host.token(), code, "clip.mp4", video(MP4_HEADER, 300_000), null));
+
+        ResponseEntity<Void> head = http.head().uri(url).retrieve().toBodilessEntity();
+
+        assertThat(head.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(head.getHeaders().getContentLength()).isEqualTo(300_000);
+        assertThat(head.getHeaders().getFirst("Accept-Ranges")).isEqualTo("bytes");
+    }
+
     private static byte[] video(byte[] header, int size) {
         byte[] bytes = new byte[size];
         new Random(size).nextBytes(bytes);

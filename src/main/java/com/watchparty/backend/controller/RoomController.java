@@ -7,26 +7,34 @@ import com.watchparty.backend.dto.UploadChunkResponse;
 import com.watchparty.backend.dto.UploadInitRequest;
 import com.watchparty.backend.dto.UploadInitResponse;
 import com.watchparty.backend.dto.UploadStatusResponse;
+import com.watchparty.backend.exception.RoomNotFoundException;
 import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.security.UserPrincipal;
+import com.watchparty.backend.service.ChunkedUploadService;
 import com.watchparty.backend.service.PlaybackService;
+import com.watchparty.backend.service.PlaybackService.UploadAuthorization;
 import com.watchparty.backend.service.RateLimiter;
 import com.watchparty.backend.service.RoomService;
 import com.watchparty.backend.storage.VideoStorage.StoredVideo;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
@@ -36,6 +44,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Watch party rooms. Every endpoint except video streaming needs a Bearer token: a registered
@@ -46,13 +55,18 @@ import java.util.UUID;
 @RequestMapping("/api/rooms")
 public class RoomController {
 
+    private static final String TOO_MANY_UNKNOWN_ROOMS = "Too many room codes that do not exist. Check the code and try again later.";
+
     private final RoomService roomService;
     private final PlaybackService playbackService;
+    private final ChunkedUploadService uploads;
     private final RateLimiter rateLimiter;
 
-    public RoomController(RoomService roomService, PlaybackService playbackService, RateLimiter rateLimiter) {
+    public RoomController(RoomService roomService, PlaybackService playbackService, ChunkedUploadService uploads,
+                          RateLimiter rateLimiter) {
         this.roomService = roomService;
         this.playbackService = playbackService;
+        this.uploads = uploads;
         this.rateLimiter = rateLimiter;
     }
 
@@ -66,22 +80,43 @@ public class RoomController {
     }
 
     @PostMapping("/{code}/join")
-    public RoomResponse join(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code) {
-        // Also what stands in the way of finding rooms by trying codes
+    public RoomResponse join(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                             HttpServletRequest http) {
         rateLimiter.check(rateLimiter.limits().joinRoom(), "join-room", principal.id(),
                 "You are joining rooms too quickly.");
-        return roomService.joinRoom(principal, code);
+        return lookingUp(http, () -> roomService.joinRoom(principal, code));
     }
 
     @GetMapping("/{code}")
-    public RoomResponse get(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code) {
-        return roomService.getRoom(principal, code);
+    public RoomResponse get(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                            HttpServletRequest http) {
+        return lookingUp(http, () -> roomService.getRoom(principal, code));
     }
 
     @PostMapping("/{code}/leave")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void leave(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code) {
-        roomService.leaveRoom(principal, code);
+    public void leave(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                      HttpServletRequest http) {
+        lookingUp(http, () -> {
+            roomService.leaveRoom(principal, code);
+            return null;
+        });
+    }
+
+    /**
+     * What stands in the way of finding rooms by trying codes: each address may try a limited number
+     * of codes that do not exist, and once it has, every room lookup from it is refused for a while
+     * (otherwise the answers for codes that do exist would still give them away).
+     */
+    private <T> T lookingUp(HttpServletRequest http, Supplier<T> lookup) {
+        var limit = rateLimiter.limits().unknownRoom();
+        rateLimiter.ensureNotUsedUp(limit, "unknown-room", http.getRemoteAddr(), TOO_MANY_UNKNOWN_ROOMS);
+        try {
+            return lookup.get();
+        } catch (RoomNotFoundException e) {
+            rateLimiter.check(limit, "unknown-room", http.getRemoteAddr(), TOO_MANY_UNKNOWN_ROOMS);
+            throw e;
+        }
     }
 
     /** Chooses the video the room watches: a direct video URL or a YouTube link. */
@@ -104,50 +139,52 @@ public class RoomController {
         // Like the permission check, before the file is read from the network
         rateLimiter.check(rateLimiter.limits().upload(), "upload", principal.id(),
                 "You are uploading videos too quickly.");
-        String roomCode = playbackService.authorizeUpload(principal, code, request.getContentLengthLong());
-        return playbackService.uploadVideo(principal, roomCode, request.getFile("file"), request.getParameter("title"));
+        try (UploadAuthorization upload = playbackService.authorizeUpload(principal, code, request.getContentLengthLong())) {
+            return playbackService.uploadVideo(principal, upload.roomCode(), request.getFile("file"),
+                    request.getParameter("title"));
+        }
     }
 
     /**
-     * Starts a chunked upload of a video (the client then sends the file in pieces and the server
-     * assembles them when the last one arrived). The permission check comes first, so an upload that
-     * is not allowed is never started.
+     * Starts a chunked upload of a video. The client then sends the file in pieces (see
+     * {@link ChunkedUploadService}); the piece that completes it makes it the room's video.
      */
     @PostMapping(path = "/{code}/video/upload/init", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public UploadInitResponse initUpload(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
-                                        @Valid @RequestBody UploadInitRequest request) {
+    public UploadInitResponse startUpload(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                                          @Valid @RequestBody UploadInitRequest request) {
         rateLimiter.check(rateLimiter.limits().upload(), "upload", principal.id(),
                 "You are uploading videos too quickly.");
-        return playbackService.initUpload(principal, code, request);
+        return uploads.start(principal, code, request);
     }
 
-    /** Status of an in-progress chunked upload (which chunks arrived), so a client can resume. */
+    /** Which chunks of an upload arrived (to resume it), or, once complete, the room's new playback state. */
     @GetMapping("/{code}/video/upload/{uploadId}")
     public UploadStatusResponse uploadStatus(@AuthenticationPrincipal UserPrincipal principal,
                                              @PathVariable String code, @PathVariable String uploadId) {
-        return playbackService.uploadStatus(uploadId, principal);
+        return uploads.status(principal, code, uploadId);
     }
 
     /**
-     * Receives one chunk of a chunked upload (multipart field "file" with the chunk's bytes, field
-     * "index" its 0-based position in the file).
+     * One chunk of a chunked upload, as the raw request body (0-based {@code index}). Checked before
+     * it is read, then streamed to disk: never held in memory. Sending a chunk again is harmless.
      */
-    @PostMapping(path = "/{code}/video/upload/chunks/{uploadId}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PutMapping(path = "/{code}/video/upload/{uploadId}/chunks/{index}",
+            consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     public UploadChunkResponse uploadChunk(@AuthenticationPrincipal UserPrincipal principal,
                                            @PathVariable String code, @PathVariable String uploadId,
-                                           MultipartHttpServletRequest request) throws IOException {
-        String indexValue = request.getParameter("index");
-        org.springframework.web.multipart.MultipartFile file = request.getFile("file");
-        if (indexValue == null || file == null) {
-            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "Missing upload chunk");
-        }
-        final int index;
-        try {
-            index = Integer.parseInt(indexValue);
-        } catch (NumberFormatException e) {
-            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid chunk index");
-        }
-        return playbackService.uploadChunk(uploadId, principal, index, file.getBytes());
+                                           @PathVariable int index, HttpServletRequest request) throws IOException {
+        rateLimiter.check(rateLimiter.limits().uploadChunk(), "upload-chunk", principal.id(),
+                "You are sending upload chunks too quickly.");
+        return uploads.receiveChunk(principal, code, uploadId, index, request.getContentLengthLong(),
+                request.getInputStream());
+    }
+
+    /** Gives up a chunked upload: what arrived is deleted. */
+    @DeleteMapping("/{code}/video/upload/{uploadId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void cancelUpload(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                             @PathVariable String uploadId) {
+        uploads.cancel(principal, code, uploadId);
     }
 
     /**
@@ -156,11 +193,36 @@ public class RoomController {
      * unguessable video id in the URL, which only room members are told, is the key.
      */
     @GetMapping("/{code}/video/file/{videoId}")
-    public ResponseEntity<Resource> streamVideo(@PathVariable String code, @PathVariable UUID videoId) {
+    public ResponseEntity<Resource> streamVideo(@PathVariable String code, @PathVariable UUID videoId,
+                                                @RequestHeader(value = HttpHeaders.RANGE, required = false) String range)
+            throws IOException {
         StoredVideo video = playbackService.loadUploadedVideo(code, videoId);
+        long length = video.resource().contentLength();
+        if (range != null && !isSatisfiable(range, length)) {
+            // Spring would answer 416 with the whole file as its body; this answer has none
+            return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    .header(HttpHeaders.CONTENT_RANGE, "bytes */" + length)
+                    .header(HttpHeaders.ACCEPT_RANGES, "bytes")
+                    .build();
+        }
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(video.format().contentType()))
                 .cacheControl(CacheControl.maxAge(Duration.ofHours(1)).cachePrivate())
                 .body(video.resource());
+    }
+
+    // A Range header Spring can serve: well formed, and every range starts inside the file
+    private static boolean isSatisfiable(String range, long length) {
+        try {
+            for (HttpRange part : HttpRange.parseRanges(range)) {
+                long start = part.getRangeStart(length);
+                if (start >= length || part.getRangeEnd(length) < start) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false; // malformed
+        }
     }
 }

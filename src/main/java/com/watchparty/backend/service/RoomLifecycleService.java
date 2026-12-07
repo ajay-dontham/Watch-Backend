@@ -5,6 +5,8 @@ import com.watchparty.backend.dto.RoomEvent;
 import com.watchparty.backend.dto.RoomEvent.CloseReason;
 import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.repository.RoomRepository.AwayParticipant;
+import com.watchparty.backend.repository.RoomRepository.ConnectionRecords;
+import com.watchparty.backend.repository.RoomRepository.Connected;
 import com.watchparty.backend.storage.VideoStorage;
 import com.watchparty.backend.websocket.RoomConnection;
 import com.watchparty.backend.websocket.RoomEventPublisher;
@@ -12,8 +14,7 @@ import com.watchparty.backend.websocket.WebSocketSessionRegistry;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.socket.CloseStatus;
@@ -51,9 +52,11 @@ import java.util.function.Predicate;
  * Pending closes and removals live in Redis, so they survive restarts. Connections do not: they
  * belong to the server process, so on startup the records of the previous process are discarded and
  * everyone gets the grace period to connect again (see {@link #forgetConnectionsOfPreviousProcess}).
+ * While running, the records are compared with the connections really open now and then (see
+ * {@link #reconcileConnectionRecords}), in case a Redis call failed when one opened or closed.
  */
 @Service
-public class RoomLifecycleService {
+public class RoomLifecycleService implements SmartInitializingSingleton {
 
     private static final Logger log = LoggerFactory.getLogger(RoomLifecycleService.class);
 
@@ -69,18 +72,29 @@ public class RoomLifecycleService {
     private final WebSocketSessionRegistry sockets;
     private final VideoStorage videoStorage;
     private final RoomProperties properties;
+    private final ChunkedUploadService uploads;
 
     /** Open STOMP sessions on this instance, by session id. */
     private final Map<String, RoomConnection> connections = new ConcurrentHashMap<>();
 
     public RoomLifecycleService(RoomRepository roomRepository, RoomEventPublisher events,
                                 WebSocketSessionRegistry sockets, VideoStorage videoStorage,
-                                RoomProperties properties) {
+                                RoomProperties properties, ChunkedUploadService uploads) {
         this.roomRepository = roomRepository;
         this.events = events;
         this.sockets = sockets;
         this.videoStorage = videoStorage;
         this.properties = properties;
+        this.uploads = uploads;
+    }
+
+    /**
+     * Runs once every bean exists: before the web server accepts its first connection and before
+     * the scheduled jobs start, so a connection that opens right after startup is never forgotten.
+     */
+    @Override
+    public void afterSingletonsInstantiated() {
+        forgetConnectionsOfPreviousProcess();
     }
 
     /**
@@ -91,7 +105,6 @@ public class RoomLifecycleService {
      * This assumes one server process per Redis database, which is all the in-memory message broker
      * supports anyway.
      */
-    @EventListener(ApplicationReadyEvent.class)
     public void forgetConnectionsOfPreviousProcess() {
         Instant now = Instant.now();
         Set<String> codes = roomRepository.findRoomsWithConnections();
@@ -105,10 +118,20 @@ public class RoomLifecycleService {
     }
 
     public void connected(String sessionId, RoomConnection connection) {
-        connections.put(sessionId, connection);
+        connections.put(sessionId, connection); // before Redis: see reconcileConnectionRecords
         String code = connection.roomCode();
 
-        if (roomRepository.participantConnected(code, sessionId, connection.userId(), properties.ttl())) {
+        Connected result = roomRepository.participantConnected(code, sessionId, connection.userId(), properties.ttl());
+        if (result == Connected.NOT_IN_ROOM) {
+            // Removed (or the room closed) between the membership check of CONNECT and now: this
+            // connection must not stay open, or a non-member could still chat and control playback
+            connections.remove(sessionId);
+            boolean roomOpen = roomRepository.exists(code);
+            log.info("Closed a connection to room {}: {}", code, roomOpen ? "no longer a participant" : "room closed");
+            sockets.closeLater(List.of(sessionId), roomOpen ? LEFT_ROOM_STATUS : ROOM_CLOSED_STATUS, Duration.ZERO);
+            return;
+        }
+        if (result == Connected.CAME_ONLINE) {
             events.publish(RoomEvent.participantOnline(code, connection.userId()));
         }
         if (connection.host() && roomRepository.hostConnected(code, sessionId, properties.ttl())) {
@@ -121,22 +144,55 @@ public class RoomLifecycleService {
         if (connection == null) {
             return;
         }
-        String code = connection.roomCode();
+        recordDisconnect(connection.roomCode(), sessionId, connection.userId(), connection.host());
+    }
+
+    private void recordDisconnect(String code, String sessionId, UUID userId, boolean host) {
         // Whole milliseconds, which is what Redis keeps: the deadline in the event and the one in
         // the room's details are then the same instant
         Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
 
         // The host is never removed for being away: their room closes instead
-        Instant removeAt = connection.host() ? null : now.plus(properties.participantGracePeriod());
-        if (roomRepository.participantDisconnected(code, sessionId, connection.userId(), removeAt)) {
-            events.publish(RoomEvent.participantOffline(code, connection.userId()));
+        Instant removeAt = host ? null : now.plus(properties.participantGracePeriod());
+        if (roomRepository.participantDisconnected(code, sessionId, userId, removeAt)) {
+            events.publish(RoomEvent.participantOffline(code, userId));
         }
 
-        if (connection.host()) {
+        if (host) {
             Instant closeAt = now.plus(properties.hostGracePeriod());
             if (roomRepository.hostDisconnected(code, sessionId, closeAt)) {
                 events.publish(RoomEvent.hostOffline(code, closeAt));
             }
+        }
+    }
+
+    /**
+     * Connection records in Redis whose connection is not open on this server any more (a Redis call
+     * failed when it closed) are handled as if it had just closed: otherwise the person would stay
+     * "online" for ever, holding their place, and a host's room would never close. A connection is
+     * added to {@code connections} before Redis records it and removed before Redis forgets it, so
+     * a connection that is just opening is never mistaken for a stale one.
+     */
+    @Scheduled(initialDelay = 1, fixedDelay = 1, timeUnit = TimeUnit.MINUTES)
+    public void reconcileConnectionRecords() {
+        for (String code : roomRepository.findRoomsWithConnections()) {
+            ConnectionRecords records = roomRepository.findConnectionRecords(code);
+            UUID hostId = roomRepository.findByCode(code).map(room -> room.hostId()).orElse(null);
+            records.participantSessions().forEach((sessionId, userId) -> {
+                if (!connections.containsKey(sessionId)) {
+                    log.info("Forgot a stale connection record of room {}", code);
+                    recordDisconnect(code, sessionId, userId, userId.equals(hostId));
+                }
+            });
+            records.hostSessions().stream()
+                    .filter(sessionId -> !connections.containsKey(sessionId)
+                            && !records.participantSessions().containsKey(sessionId))
+                    .forEach(sessionId -> {
+                        log.info("Forgot a stale host connection record of room {}", code);
+                        if (hostId != null) {
+                            recordDisconnect(code, sessionId, hostId, true);
+                        }
+                    });
         }
     }
 
@@ -204,6 +260,7 @@ public class RoomLifecycleService {
     private void onRoomClosed(String code, CloseReason reason) {
         events.publish(RoomEvent.roomClosed(code, reason));
         sockets.closeLater(sessionIds(c -> c.roomCode().equals(code)), ROOM_CLOSED_STATUS, ROOM_CLOSED_SOCKET_DELAY);
+        uploads.discardRoom(code);
         videoStorage.deleteRoom(code);
     }
 

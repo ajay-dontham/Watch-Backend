@@ -43,11 +43,15 @@ A registered user's session lasts 30 days and a guest's 12 hours; every refresh 
 |---|---|---|
 | `POST /api/rooms` | `{name, playbackControl?}` | `201` Room |
 | `POST /api/rooms/{code}/join` | none | Room. `404` unknown code, `409` room full. Joining a room you are already in changes nothing |
-| `GET /api/rooms/{code}` | none | Room (members only, otherwise `403`) |
+| `GET /api/rooms/{code}` | none | Room (members only, otherwise `403`). `404` unknown code |
 | `POST /api/rooms/{code}/leave` | none | `204`. If the host leaves, the room closes for everyone |
 | `PUT /api/rooms/{code}/video` | `{url, title?}` | PlaybackState. `400` unusable link, `403` not allowed |
 | `POST /api/rooms/{code}/video/upload` | multipart form: `file`, optional `title` | PlaybackState. `400` not a supported video, `403` not allowed, `413` too large |
-| `GET /api/rooms/{code}/video/file/{id}` | none, **no token needed** | the uploaded file, with byte-range support |
+| `POST /api/rooms/{code}/video/upload/init` | `{filename, title?, size}` | `{uploadId, chunkSize, chunkCount}`: starts a chunked upload (below). `400` not a video name, `403` not allowed, `413` too large, `429` too many uploads in progress, `507` no disk space |
+| `PUT /api/rooms/{code}/video/upload/{uploadId}/chunks/{index}` | the chunk's bytes, `Content-Type: application/octet-stream` | `{index, uploadedChunks, uploadedBytes, playback}`; `playback` (the room's new PlaybackState) only from the chunk that completed the file. `400` wrong length or index, or not a video, `404` unknown upload, `411` no length |
+| `GET /api/rooms/{code}/video/upload/{uploadId}` | none | `{uploadId, size, chunkSize, chunkCount, receivedChunks, receivedBytes, receivedIndexes, complete, playback?}` |
+| `DELETE /api/rooms/{code}/video/upload/{uploadId}` | none | `204`: the upload is given up and what arrived is deleted |
+| `GET /api/rooms/{code}/video/file/{id}` | none, **no token needed** | the uploaded file, with byte-range support (`206`; `416` with no body for a range past the end). `HEAD` works too |
 
 - `playbackControl`: `EVERYONE` (default, any member can choose the video and play/pause/seek) or `HOST_ONLY`.
 - Room codes are 6 characters, not case-sensitive. A room holds at most 4 people.
@@ -57,6 +61,24 @@ A registered user's session lasts 30 days and a guest's 12 hours; every refresh 
 **Uploads.** Anyone who may control playback (guests included) can upload an MP4, M4V, MOV, WebM, MKV or OGV
 file of up to 2 GB. It is stored and served exactly as uploaded, so quality is untouched. A room keeps one
 upload at a time: it is deleted when another video is chosen or the room closes.
+
+**Chunked uploads**, for files over a few megabytes (the frontend uses them above 8 MB):
+
+1. `POST .../video/upload/init` with the file's name and size. The server checks permission, the size
+   and the name, sets the disk space aside and answers with the chunk size and count.
+2. `PUT` each chunk (`index` from 0; every chunk is `chunkSize` bytes except the last) as the raw
+   request body, a few at a time, in any order. Each one is checked (owner, room, exact length) before
+   it is read, then written straight to disk. Chunk 0 must start like a video file, or the upload is
+   refused at once.
+3. The chunk that completes the file stores it, makes it the room's video (broadcast as usual) and
+   answers with `playback`.
+
+Sending a chunk again is harmless, also after the upload finished: a client that lost the answer to its
+last chunk gets the same answer again (for 10 minutes), and `GET .../upload/{uploadId}` says
+`complete: true` with the `playback` it ended with. Only the person who started an upload can send to
+it, see it or cancel it; anyone else gets `404`. Each person can have 3 uploads in progress. An upload
+is deleted when it is cancelled, when its room closes, after an hour without a chunk, and on a server
+restart.
 
 ```js
 const form = new FormData();
@@ -136,7 +158,7 @@ client.activate();
 | receive | `/topic/rooms/{code}` | RoomEvent |
 | receive | `/topic/rooms/{code}/playback` | PlaybackState, after every change |
 | receive | `/topic/rooms/{code}/chat` | ChatMessage |
-| receive | `/user/queue/errors` | `{message}` when one of your messages was rejected |
+| receive | `/user/queue/errors` | `{message, destination}` when one of your messages was rejected; `destination` is where you sent it, e.g. `/app/rooms/7A4GLQ/playback` |
 | receive | `/user/queue/time` | `{clientTime, serverTime}` reply to a time request |
 | subscribe once | `/app/rooms/{code}/playback` | the current PlaybackState |
 | subscribe once | `/app/rooms/{code}/chat` | array of recent ChatMessages, oldest first (up to 100) |
@@ -203,7 +225,14 @@ PlaybackCommand: always send what your player is doing now.
 {"playing": false, "positionMs": 15400}                        // pause
 {"playing": true,  "positionMs": 90000}                        // seek (playing = whatever it was)
 {"playing": true,  "positionMs": 90000, "playbackRate": 1.5}   // change speed (0.25 to 4, optional)
+{"playing": true,  "positionMs": 12000, "version": 7}          // made from the state at version 7 (optional)
 ```
+
+`version` (optional) is the version of the state the command was made from. If someone else changed the
+room since, the command is refused ("Someone else changed the playback at the same moment.", on
+`/user/queue/errors`) and the sender follows the newer state, which it received as usual. Changes made
+since by the sender themselves do not count, so a quick play-then-pause or a dragged seek bar all apply.
+A command without `version` is always applied.
 
 ### What the client does
 
@@ -238,7 +267,9 @@ message is not acted on and the reason arrives on `/user/queue/errors`; the conn
 | Create a room | 10 / minute | user or guest |
 | Join a room | 30 / minute | user or guest |
 | Choose a video by link | 20 / minute | user or guest |
-| Upload a video | 5 / 10 minutes | user or guest |
+| Send an upload chunk | 600 / minute | user or guest |
+| Look up a room code that does not exist (`GET`, `join`, `leave`) | 20 / 10 minutes | client address; once used up, **every** room lookup from that address is refused until the period ends |
+| Upload a video (a chunked upload counts when it starts) | 5 / 10 minutes | user or guest |
 | Chat messages | 10 / 10 seconds | user or guest |
 | Play, pause, seek | 120 / 10 seconds | user or guest |
 

@@ -15,15 +15,19 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Keeps uploaded videos on local disk as {@code <dir>/<ROOM CODE>/<video id>.<extension>}.
- * Room codes and video ids are validated before they get here, so they are safe to use in paths.
+ * Keeps uploaded videos on local disk as {@code <dir>/<ROOM CODE>/<video id>.<extension>}, and
+ * uploads that arrive in parts as {@code <dir>/tmp/<upload id>.part} until they are complete.
+ * Room codes, video ids and upload ids are validated or generated before they get here, so they
+ * are safe to use in paths.
  * <p>
  * Deletions are best effort: a file that is still being streamed cannot always be removed
  * (notably on Windows). Whatever is left behind is removed by the periodic cleanup of closed rooms.
@@ -35,13 +39,19 @@ public class LocalVideoStorage implements VideoStorage {
 
     // Never fill the disk completely
     private static final long MIN_FREE_BYTES = 1024L * 1024 * 1024;
+    private static final String PART_SUFFIX = ".part";
 
     private final Path root;
+    private final Path partsDir;
+    // Bytes promised to uploads in progress. Conservative: a part that is half written counts its
+    // whole size here although half of it already uses the disk.
+    private long reservedBytes;
 
     public LocalVideoStorage(UploadProperties properties) {
         this.root = properties.dir().toAbsolutePath().normalize();
+        this.partsDir = root.resolve("tmp");
         try {
-            Files.createDirectories(root);
+            Files.createDirectories(partsDir);
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot create the upload folder " + root, e);
         }
@@ -49,12 +59,28 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
-    public boolean hasSpaceFor(long bytes) {
+    public synchronized Optional<SpaceReservation> reserve(long bytes) {
+        long size = Math.max(0, bytes);
+        long usable;
         try {
-            return Files.getFileStore(root).getUsableSpace() - Math.max(0, bytes) >= MIN_FREE_BYTES;
+            usable = Files.getFileStore(root).getUsableSpace();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+        if (usable - reservedBytes - size < MIN_FREE_BYTES) {
+            return Optional.empty();
+        }
+        reservedBytes += size;
+        AtomicBoolean open = new AtomicBoolean(true);
+        return Optional.of(() -> {
+            if (open.getAndSet(false)) {
+                release(size);
+            }
+        });
+    }
+
+    private synchronized void release(long bytes) {
+        reservedBytes -= bytes;
     }
 
     @Override
@@ -65,11 +91,41 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
-    public void store(String roomCode, UUID videoId, VideoFileFormat format, Path source) throws IOException {
+    public void store(String roomCode, UUID videoId, VideoFileFormat format, Path partFile) throws IOException {
         Path roomDir = Files.createDirectories(roomDir(roomCode));
-        // The chunks arrived over HTTP and were assembled into a file: move it into place
-        // (Files.move is a move when possible, a copy otherwise - no second read of the same data)
-        Files.move(source, roomDir.resolve(fileName(videoId, format)));
+        // Same disk: a rename, not a copy
+        Files.move(partFile, roomDir.resolve(fileName(videoId, format)), StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    @Override
+    public Path newPartFile(String uploadId) throws IOException {
+        Files.createDirectories(partsDir);
+        return Files.createFile(partsDir.resolve(uploadId + PART_SUFFIX));
+    }
+
+    @Override
+    public boolean deletePartFile(Path partFile) {
+        try {
+            Files.deleteIfExists(partFile);
+            return true;
+        } catch (IOException e) {
+            log.debug("Could not delete {} yet", partFile, e);
+            return false;
+        }
+    }
+
+    @Override
+    public void deleteAllPartFiles() {
+        try (Stream<Path> files = Files.list(partsDir)) {
+            long deleted = files.filter(file -> file.getFileName().toString().endsWith(PART_SUFFIX))
+                    .filter(this::deletePartFile)
+                    .count();
+            if (deleted > 0) {
+                log.info("Deleted {} unfinished upload(s) left from before the restart", deleted);
+            }
+        } catch (IOException e) {
+            log.warn("Could not clean up unfinished uploads in {}", partsDir, e);
+        }
     }
 
     @Override
@@ -85,22 +141,14 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
-    public void deleteOthers(String roomCode, UUID videoIdToKeep) {
-        Path roomDir = roomDir(roomCode);
-        if (!Files.isDirectory(roomDir)) {
-            return;
-        }
-        String keepPrefix = videoIdToKeep + ".";
-        try (Stream<Path> files = Files.list(roomDir)) {
-            files.filter(file -> !file.getFileName().toString().startsWith(keepPrefix)).forEach(file -> {
-                try {
-                    Files.deleteIfExists(file);
-                } catch (IOException e) {
-                    log.debug("Could not delete {} yet", file, e);
-                }
-            });
-        } catch (IOException e) {
-            log.warn("Could not clean up replaced videos of room {}", roomCode, e);
+    public void delete(String roomCode, UUID videoId) {
+        for (VideoFileFormat format : VideoFileFormat.values()) {
+            Path file = roomDir(roomCode).resolve(fileName(videoId, format));
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException e) {
+                log.debug("Could not delete {} yet", file, e);
+            }
         }
     }
 

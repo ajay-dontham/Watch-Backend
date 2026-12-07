@@ -54,7 +54,8 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
         }
 
         switch (accessor.getCommand()) {
-            case CONNECT -> authenticate(accessor);
+            // STOMP is the other name a client may use for CONNECT: the same check
+            case CONNECT, STOMP -> authenticate(accessor);
             case SUBSCRIBE -> authorizeSubscribe(accessor);
             case SEND -> authorizeSend(accessor);
             default -> { /* DISCONNECT, UNSUBSCRIBE, ACK... need no checks */ }

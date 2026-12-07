@@ -22,7 +22,11 @@ import java.time.Duration;
  * @param createRoom rooms created
  * @param joinRoom   rooms joined; this is also what limits guessing room codes
  * @param setVideo   videos chosen by link
- * @param upload     videos uploaded
+ * @param upload     videos uploaded (a chunked upload counts once, when it starts)
+ * @param uploadChunk pieces of chunked uploads sent (a 2 GB video is 256 of them)
+ * @param unknownRoom room codes tried that do not exist, per address; once used up, every room
+ *                    lookup from that address is refused until the period ends, so trying codes
+ *                    cannot tell rooms that exist from ones that do not
  * @param chat       chat messages sent
  * @param playback   play, pause and seek commands (dragging the seek bar sends several a second)
  */
@@ -37,6 +41,8 @@ public record RateLimitProperties(
         @DefaultValue("30/1m") Limit joinRoom,
         @DefaultValue("20/1m") Limit setVideo,
         @DefaultValue("5/10m") Limit upload,
+        @DefaultValue("600/1m") Limit uploadChunk,
+        @DefaultValue("20/10m") Limit unknownRoom,
         @DefaultValue("10/10s") Limit chat,
         @DefaultValue("120/10s") Limit playback
 ) {

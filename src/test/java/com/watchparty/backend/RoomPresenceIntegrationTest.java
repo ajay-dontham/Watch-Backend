@@ -1,6 +1,8 @@
 package com.watchparty.backend;
 
+import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.service.RoomLifecycleService;
+import com.watchparty.backend.websocket.RoomConnection;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -14,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -40,6 +43,9 @@ class RoomPresenceIntegrationTest extends AbstractRoomIntegrationTest {
 
     @Autowired
     private RoomLifecycleService lifecycleService;
+
+    @Autowired
+    private RoomRepository roomRepository;
 
     // ---- The host, in the room's details ----------------------------------------------------
 
@@ -332,4 +338,44 @@ class RoomPresenceIntegrationTest extends AbstractRoomIntegrationTest {
             return false;
         }
     }
+
+    // ---- Records and connections that disagree ----------------------------------------------
+
+    @Test
+    void aConnectionRecordWhoseConnectionIsNotOpenIsForgotten() throws Exception {
+        Guest host = guest("Host");
+        Guest member = guest("Member");
+        String code = createRoom(host.token());
+        joinRoom(member.token(), code);
+        BlockingQueue<Map<String, Object>> events = subscribeRoomEvents(connect(host.token(), code), code);
+        // A record of a connection that is not open on this server (Redis failed when it closed)
+        roomRepository.participantConnected(code, "lost-session", UUID.fromString(member.id()), Duration.ofHours(1));
+        assertThat(roomRepository.findOnlineParticipants(code)).contains(UUID.fromString(member.id()));
+
+        lifecycleService.reconcileConnectionRecords();
+
+        assertThat(awaitEvent(events, "PARTICIPANT_OFFLINE")).containsEntry("participantId", member.id());
+        assertThat(roomRepository.findOnlineParticipants(code)).doesNotContain(UUID.fromString(member.id()));
+        // ...and, like anyone who stays away, they are removed after the grace period
+        assertThat(awaitEvent(events, "PARTICIPANT_LEFT")).containsEntry("participantId", member.id());
+    }
+
+    @Test
+    void aConnectionOfSomeoneWhoIsNoLongerInTheRoomIsNotRecorded() throws Exception {
+        Guest host = guest("Host");
+        Guest member = guest("Member");
+        String code = createRoom(host.token());
+        joinRoom(member.token(), code);
+        BlockingQueue<Map<String, Object>> events = subscribeRoomEvents(connect(host.token(), code), code);
+        leaveRoom(member.token(), code);
+        awaitEvent(events, "PARTICIPANT_LEFT");
+
+        // Their connection passed the membership check a moment before they were removed
+        UUID memberId = UUID.fromString(member.id());
+        lifecycleService.connected("late-session", new RoomConnection(code, memberId, "Member", false, true));
+
+        assertNoEvent(events, "PARTICIPANT_ONLINE", Duration.ofMillis(500));
+        assertThat(roomRepository.findOnlineParticipants(code)).doesNotContain(memberId);
+    }
+
 }

@@ -7,6 +7,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -33,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
         "app.rate-limit.set-video=2/1m",
         "app.rate-limit.chat=3/2s",
         "app.rate-limit.playback=4/2s",
+        "app.rate-limit.unknown-room=3/1m",
         "spring.data.redis.database=9"
 })
 class RateLimitIntegrationTest extends AbstractRoomIntegrationTest {
@@ -251,4 +253,21 @@ class RateLimitIntegrationTest extends AbstractRoomIntegrationTest {
             return new Answer(response.getStatusCode(), response.getHeaders(), hasJson ? response.bodyTo(JSON) : null);
         });
     }
+
+    @Test
+    void tryingRoomCodesThatDoNotExistIsLimitedAndThenEveryLookupIsRefused() {
+        String hostToken = guestToken("Host");
+        String realCode = createRoom(hostToken);
+        String prober = guestToken("Prober");
+
+        for (String unknown : List.of("AAAAA2", "AAAAA3", "AAAAA4")) {
+            assertThat(roomStatus(prober, unknown)).isEqualTo(HttpStatus.NOT_FOUND);
+        }
+        assertThat(roomStatus(prober, "AAAAA5")).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        // Now even a room that exists gives nothing away, whichever way it is asked about
+        assertThat(roomStatus(prober, realCode)).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(exchange(HttpMethod.POST, "/api/rooms/" + realCode + "/join", prober, null).getStatusCode())
+                .isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+    }
+
 }

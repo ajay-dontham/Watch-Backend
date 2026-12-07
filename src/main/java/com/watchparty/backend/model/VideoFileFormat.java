@@ -45,13 +45,25 @@ public enum VideoFileFormat {
         if (filename == null || header == null) {
             return Optional.empty();
         }
-        int dot = filename.lastIndexOf('.');
-        String extension = dot < 0 ? "" : filename.substring(dot + 1).toLowerCase(Locale.ROOT);
-
+        String extension = extensionOf(filename);
         return Arrays.stream(values())
                 .filter(format -> format.extension.equals(extension))
                 .filter(format -> format.container.matches(header))
                 .findFirst();
+    }
+
+    /** Whether the file name ends in the extension of a supported video (its content is checked later). */
+    public static boolean hasKnownExtension(String filename) {
+        if (filename == null) {
+            return false;
+        }
+        String extension = extensionOf(filename);
+        return Arrays.stream(values()).anyMatch(format -> format.extension.equals(extension));
+    }
+
+    private static String extensionOf(String filename) {
+        int dot = filename.lastIndexOf('.');
+        return dot < 0 ? "" : filename.substring(dot + 1).toLowerCase(Locale.ROOT);
     }
 
     private enum Container {

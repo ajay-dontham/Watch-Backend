@@ -51,19 +51,28 @@ public class PlaybackRepository {
             return redis.call('HGETALL', KEYS[2])
             """, List.class);
 
-    // KEYS: room, playback | ARGV: playing (1/0), positionMillis, rate ('' keeps the current one), nowMillis, actorId, expectedVersion (''
-    //        for a client that did not send one, which means: always apply)
-    // Returns the new state, or {} if the room is gone or has no video yet. A command from an older
-    // version than the room is at is stale and is not applied: it is answered with the current state
-    // so a late or duplicated event cannot override what the room already did.
+    // Added to a script's answer: whether it changed the state ('1') or found the command stale ('0')
+    private static final String APPLIED = "_applied";
+
+    // KEYS: room, playback | ARGV: playing (1/0), positionMillis, rate ('' keeps the current one), nowMillis, actorId,
+    //       expectedVersion ('' for a client that did not send one, which means: always apply)
+    // Returns the state with '_applied', or {} if the room is gone or has no video yet.
+    // A command made from an older version than the room is at is stale, unless every change since
+    // was made by the same person (their quick play-then-pause, or a seek bar being dragged, carry
+    // the version they last saw). A stale command is not applied, so a late one cannot override
+    // what someone else did in the meantime; the current state comes back with '_applied' = '0'.
     @SuppressWarnings("rawtypes")
     private static final RedisScript<List> UPDATE_PLAYBACK = RedisScript.of("""
             if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('HEXISTS', KEYS[2], 'url') == 0 then
               return {}
             end
             local version = tonumber(redis.call('HGET', KEYS[2], 'version')) or 0
-            if ARGV[6] ~= '' and tonumber(ARGV[6]) < version then
-              return redis.call('HGETALL', KEYS[2])
+            if ARGV[6] ~= '' and tonumber(ARGV[6]) < version
+                and redis.call('HGET', KEYS[2], 'updatedBy') ~= ARGV[5] then
+              local current = redis.call('HGETALL', KEYS[2])
+              table.insert(current, '_applied')
+              table.insert(current, '0')
+              return current
             end
             redis.call('HINCRBY', KEYS[2], 'version', 1)
             redis.call('HSET', KEYS[2],
@@ -71,7 +80,10 @@ public class PlaybackRepository {
             if ARGV[3] ~= '' then
               redis.call('HSET', KEYS[2], 'rate', ARGV[3])
             end
-            return redis.call('HGETALL', KEYS[2])
+            local updated = redis.call('HGETALL', KEYS[2])
+            table.insert(updated, '_applied')
+            table.insert(updated, '1')
+            return updated
             """, List.class);
 
     private final StringRedisTemplate redis;
@@ -94,13 +106,14 @@ public class PlaybackRepository {
     }
 
     /**
-     * Applies a play/pause/seek. Empty if the room no longer exists or no video has been selected;
-     * a stale command is answered with the current state instead of being applied.
+     * Applies a play/pause/seek. Empty if the room no longer exists or no video has been selected.
+     * A stale command (see the script) is not applied: the answer then has {@code applied = false}
+     * and the state the room is at.
      *
-     * @param expectedVersion the client's version of the state it acted from, or null to apply anyway
+     * @param expectedVersion the version of the state the client acted from, or null to apply anyway
      */
-    public Optional<PlaybackState> update(String code, boolean playing, long positionMs, Double playbackRate,
-                                          UUID actorId, long now, Long expectedVersion) {
+    public Optional<PlaybackUpdate> update(String code, boolean playing, long positionMs, Double playbackRate,
+                                           UUID actorId, long now, Long expectedVersion) {
         List<?> result = redis.execute(UPDATE_PLAYBACK, keys(code),
                 playing ? "1" : "0",
                 String.valueOf(positionMs),
@@ -108,7 +121,13 @@ public class PlaybackRepository {
                 String.valueOf(now),
                 actorId.toString(),
                 expectedVersion == null ? "" : String.valueOf(expectedVersion));
-        return toState(toMap(result), now);
+        Map<String, String> hash = toMap(result);
+        boolean applied = "1".equals(hash.remove(APPLIED));
+        return toState(hash, now).map(state -> new PlaybackUpdate(state, applied));
+    }
+
+    /** The answer to a play/pause/seek: the room's state, and whether the command changed it. */
+    public record PlaybackUpdate(PlaybackState state, boolean applied) {
     }
 
     /** The current state, stamped with {@code now} as its server time. Empty if no video has been selected. */

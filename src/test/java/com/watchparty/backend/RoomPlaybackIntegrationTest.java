@@ -138,6 +138,73 @@ class RoomPlaybackIntegrationTest extends AbstractRoomIntegrationTest {
     }
 
     @Test
+    void aCommandMadeFromAnOlderStateIsRefusedOnlyWhenSomeoneElseChangedTheRoomSince() throws Exception {
+        Guest host = guest("Host");
+        Guest member = guest("Member");
+        String code = createRoom(host.token());
+        joinRoom(member.token(), code);
+        StompSession hostSession = connect(host.token(), code);
+        StompSession memberSession = connect(member.token(), code);
+        BlockingQueue<Map<String, Object>> hostView = subscribeJson(hostSession, playbackTopic(code));
+        BlockingQueue<Map<String, Object>> memberErrors = subscribeJson(memberSession, "/user/queue/errors");
+        put("/api/rooms/" + code + "/video", host.token(), Map.of("url", VIDEO_URL));
+        assertThat(number(await(hostView), "version")).isEqualTo(1);
+
+        // Made from the state the room is at: applied and sent to everyone
+        hostSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 1_000, "version", 1));
+        Map<String, Object> playing = await(hostView);
+        assertThat(playing).containsEntry("playing", true);
+        assertThat(number(playing, "version")).isEqualTo(2);
+
+        // Two quick commands from the same person, both made from version 2: both apply
+        hostSession.send(playbackDestination(code), Map.of("playing", false, "positionMs", 2_000, "version", 2));
+        hostSession.send(playbackDestination(code), Map.of("playing", false, "positionMs", 9_000, "version", 2));
+        Map<String, Object> first = await(hostView);
+        Map<String, Object> second = await(hostView);
+        assertThat(List.of(number(first, "version"), number(second, "version"))).containsExactlyInAnyOrder(3L, 4L);
+        assertThat(List.of(number(first, "positionMs"), number(second, "positionMs")))
+                .containsExactlyInAnyOrder(2_000L, 9_000L);
+
+        // The member acts on version 2, but the host changed the room since: refused, nothing changes
+        memberSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 0, "version", 2));
+        Map<String, Object> refusal = await(memberErrors);
+        assertThat(refusal).containsEntry("message", "Someone else changed the playback at the same moment.")
+                .containsEntry("destination", playbackDestination(code));
+        assertNoMessage(hostView, Duration.ofMillis(500));
+
+        // Made from the state the room is at now, it is applied
+        memberSession.send(playbackDestination(code), Map.of("playing", true, "positionMs", 0, "version", 4));
+        Map<String, Object> afterMember = await(hostView);
+        assertThat(afterMember).containsEntry("playing", true).containsEntry("updatedBy", member.id());
+        assertThat(number(afterMember, "version")).isEqualTo(5);
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void aStompFrameWithoutATokenIsRefusedLikeAConnectFrame() throws Exception {
+        BlockingQueue<String> frames = new java.util.concurrent.LinkedBlockingQueue<>();
+        var client = new org.springframework.web.socket.client.standard.StandardWebSocketClient();
+        var socket = client.execute(new org.springframework.web.socket.handler.TextWebSocketHandler() {
+            @Override
+            protected void handleTextMessage(org.springframework.web.socket.WebSocketSession session,
+                                             org.springframework.web.socket.TextMessage message) {
+                frames.add(message.getPayload());
+            }
+        }, "ws://localhost:" + port + "/ws").get(5, java.util.concurrent.TimeUnit.SECONDS);
+        try {
+            socket.sendMessage(new org.springframework.web.socket.TextMessage(
+                    "STOMP\naccept-version:1.2\nhost:localhost\nheart-beat:0,0\n\n\u0000"));
+            String answer = frames.poll(EVENT_TIMEOUT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertThat(answer).as("the server's answer").isNotNull().startsWith("ERROR");
+        } finally {
+            if (socket.isOpen()) {
+                socket.close();
+            }
+        }
+    }
+
+    @Test
     void hostOnlyRoomsLetOnlyTheHostControlPlayback() throws Exception {
         Guest host = guest("Host");
         Guest member = guest("Member");

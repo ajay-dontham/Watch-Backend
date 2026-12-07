@@ -4,6 +4,7 @@ import com.watchparty.backend.websocket.StompAuthChannelInterceptor;
 import com.watchparty.backend.websocket.WebSocketSessionRegistry;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.messaging.Message;
@@ -49,9 +50,10 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         this.corsProperties = corsProperties;
     }
 
-    // Spring's own broker scheduler; @Lazy avoids a circular reference
+    // Spring's own broker scheduler (the scheduled jobs have theirs, see SchedulingConfig); @Lazy
+    // avoids a circular reference
     @Autowired
-    public void setHeartbeatScheduler(@Lazy TaskScheduler messageBrokerTaskScheduler) {
+    public void setHeartbeatScheduler(@Lazy @Qualifier("messageBrokerTaskScheduler") TaskScheduler messageBrokerTaskScheduler) {
         this.heartbeatScheduler = messageBrokerTaskScheduler;
     }
 

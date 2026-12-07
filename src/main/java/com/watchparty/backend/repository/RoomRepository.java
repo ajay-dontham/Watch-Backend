@@ -15,8 +15,10 @@ import tools.jackson.databind.json.JsonMapper;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -368,13 +370,39 @@ public class RoomRepository {
         return hash.values(RoomKeys.sessions(code)).stream().map(UUID::fromString).collect(Collectors.toSet());
     }
 
+    /** What recording a new connection found. */
+    public enum Connected {
+        /** It is the participant's first open connection. */
+        CAME_ONLINE,
+        /** They already had another one. */
+        ALREADY_ONLINE,
+        /** The room is gone, or they are no longer in it (removed a moment before): nothing was recorded. */
+        NOT_IN_ROOM
+    }
+
+    /** Records an open connection and cancels the participant's pending removal. */
+    public Connected participantConnected(String code, String sessionId, UUID participantId, Duration ttl) {
+        Long result = redis.execute(PARTICIPANT_CONNECTED, RoomKeys.presence(code),
+                sessionId, participantId.toString(), RoomKeys.leavingMember(code, participantId), ttlSeconds(ttl));
+        if (result == null || result < 0) {
+            return Connected.NOT_IN_ROOM;
+        }
+        return result == 1 ? Connected.CAME_ONLINE : Connected.ALREADY_ONLINE;
+    }
+
     /**
-     * Records an open connection and cancels the participant's pending removal.
-     * True if they just came online (it is their first open connection).
+     * The connections recorded for a room: session id to participant id, and which sessions are the
+     * host's. For comparing with the connections that are really open.
      */
-    public boolean participantConnected(String code, String sessionId, UUID participantId, Duration ttl) {
-        return isOne(redis.execute(PARTICIPANT_CONNECTED, RoomKeys.presence(code),
-                sessionId, participantId.toString(), RoomKeys.leavingMember(code, participantId), ttlSeconds(ttl)));
+    public record ConnectionRecords(Map<String, UUID> participantSessions, Set<String> hostSessions) {
+    }
+
+    public ConnectionRecords findConnectionRecords(String code) {
+        HashOperations<String, String, String> hash = redis.opsForHash();
+        Map<String, UUID> participantSessions = new HashMap<>();
+        hash.entries(RoomKeys.sessions(code)).forEach((session, owner) -> participantSessions.put(session, UUID.fromString(owner)));
+        Set<String> hostSessions = redis.opsForSet().members(RoomKeys.hostSessions(code));
+        return new ConnectionRecords(participantSessions, hostSessions == null ? Set.of() : hostSessions);
     }
 
     /**
