@@ -3,14 +3,17 @@ package com.watchparty.backend.service;
 import com.watchparty.backend.config.RoomProperties;
 import com.watchparty.backend.dto.RoomEvent;
 import com.watchparty.backend.dto.RoomEvent.CloseReason;
+import com.watchparty.backend.repository.AudioFileRepository;
 import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.repository.RoomRepository.AwayParticipant;
 import com.watchparty.backend.repository.RoomRepository.ConnectionRecords;
 import com.watchparty.backend.repository.RoomRepository.Connected;
-import com.watchparty.backend.storage.VideoStorage;
+import com.watchparty.backend.storage.MediaStorage;
 import com.watchparty.backend.websocket.RoomConnection;
 import com.watchparty.backend.websocket.RoomEventPublisher;
 import com.watchparty.backend.websocket.WebSocketSessionRegistry;
+
+import jakarta.annotation.PreDestroy;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +31,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
@@ -71,22 +76,25 @@ public class RoomLifecycleService implements SmartInitializingSingleton {
     private final RoomRepository roomRepository;
     private final RoomEventPublisher events;
     private final WebSocketSessionRegistry sockets;
-    private final VideoStorage videoStorage;
+    private final MediaStorage mediaStorage;
     private final RoomProperties properties;
     private final ChunkedUploadService uploads;
+    private final AudioFileRepository audioFiles;
 
     /** Open STOMP sessions on this instance, by session id. */
     private final Map<String, RoomConnection> connections = new ConcurrentHashMap<>();
 
     public RoomLifecycleService(RoomRepository roomRepository, RoomEventPublisher events,
-                                WebSocketSessionRegistry sockets, VideoStorage videoStorage,
-                                RoomProperties properties, ChunkedUploadService uploads) {
+                                WebSocketSessionRegistry sockets, MediaStorage mediaStorage,
+                                RoomProperties properties, ChunkedUploadService uploads,
+                                AudioFileRepository audioFiles) {
         this.roomRepository = roomRepository;
         this.events = events;
         this.sockets = sockets;
-        this.videoStorage = videoStorage;
+        this.mediaStorage = mediaStorage;
         this.properties = properties;
         this.uploads = uploads;
+        this.audioFiles = audioFiles;
     }
 
     /**
@@ -97,6 +105,58 @@ public class RoomLifecycleService implements SmartInitializingSingleton {
     public void afterSingletonsInstantiated() {
         if (forgetConnectionsAtStartup) {
             forgetConnectionsOfPreviousProcess();
+            songRecords.execute(this::markSongsOfGoneRooms);
+        }
+    }
+
+    /**
+     * The records of uploaded songs are marked deleted with their files, on a thread of their own:
+     * the database is never waited for by the jobs that close rooms (every second), and it is not
+     * asked anything when there is nothing to mark, so a database that sleeps when idle can sleep.
+     */
+    private final ExecutorService songRecords = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "song-records");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /** Rooms whose song records are still to be marked deleted (retried if the database was away). */
+    private final Set<String> songRecordsToMark = ConcurrentHashMap.newKeySet();
+
+    @PreDestroy
+    void stopMarkingSongRecords() {
+        songRecords.shutdown();
+    }
+
+    private void markSongRecordsLater(String code) {
+        songRecordsToMark.add(code);
+        songRecords.execute(this::markPendingSongRecords);
+    }
+
+    private void markPendingSongRecords() {
+        for (String code : songRecordsToMark) {
+            try {
+                audioFiles.markRoomDeleted(code, Instant.now());
+                songRecordsToMark.remove(code);
+            } catch (RuntimeException e) {
+                log.warn("Could not mark the songs of room {} as deleted yet", code, e);
+                return; // the database is away: the next cleanup tries again
+            }
+        }
+    }
+
+    /**
+     * Once, at startup: songs recorded for rooms that are gone (their files went with a restart that
+     * emptied the disk, or the database was away when they closed) are marked deleted.
+     */
+    private void markSongsOfGoneRooms() {
+        try {
+            for (String code : audioFiles.findRoomCodesWithLiveFiles()) {
+                if (!roomRepository.exists(code)) {
+                    audioFiles.markRoomDeleted(code, Instant.now());
+                }
+            }
+        } catch (RuntimeException e) {
+            log.warn("Could not check the songs of closed rooms at startup", e);
         }
     }
 
@@ -253,15 +313,21 @@ public class RoomLifecycleService implements SmartInitializingSingleton {
     }
 
     /**
-     * Removes uploaded videos whose room no longer exists: rooms that expired without being closed,
-     * leftovers from a restart, and files that could not be deleted while they were still being streamed.
+     * Removes uploaded files whose room no longer exists: rooms that expired without being closed,
+     * leftovers from a restart, and files that could not be deleted while they were still being
+     * streamed. The records of such rooms' songs are marked deleted (the database is only asked when
+     * there is something to mark).
      */
     @Scheduled(initialDelay = 10, fixedDelay = 10, timeUnit = TimeUnit.MINUTES)
     public void removeVideosOfClosedRooms() {
-        for (String code : videoStorage.roomsWithVideos()) {
+        for (String code : mediaStorage.roomsWithFiles()) {
             if (!roomRepository.exists(code)) {
-                videoStorage.deleteRoom(code);
+                mediaStorage.deleteRoom(code);
+                songRecordsToMark.add(code);
             }
+        }
+        if (!songRecordsToMark.isEmpty()) {
+            songRecords.execute(this::markPendingSongRecords);
         }
     }
 
@@ -269,7 +335,10 @@ public class RoomLifecycleService implements SmartInitializingSingleton {
         events.publish(RoomEvent.roomClosed(code, reason));
         sockets.closeLater(sessionIds(c -> c.roomCode().equals(code)), ROOM_CLOSED_STATUS, ROOM_CLOSED_SOCKET_DELAY);
         uploads.discardRoom(code);
-        videoStorage.deleteRoom(code);
+        // Only a room that had uploaded files can have song records (most rooms have none)
+        if (mediaStorage.deleteRoom(code)) {
+            markSongRecordsLater(code);
+        }
     }
 
     private List<String> sessionIds(Predicate<RoomConnection> filter) {

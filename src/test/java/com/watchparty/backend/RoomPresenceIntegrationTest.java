@@ -1,5 +1,6 @@
 package com.watchparty.backend;
 
+import com.watchparty.backend.model.RoomType;
 import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.service.RoomLifecycleService;
 import com.watchparty.backend.websocket.RoomConnection;
@@ -372,7 +373,7 @@ class RoomPresenceIntegrationTest extends AbstractRoomIntegrationTest {
 
         // Their connection passed the membership check a moment before they were removed
         UUID memberId = UUID.fromString(member.id());
-        lifecycleService.connected("late-session", new RoomConnection(code, memberId, "Member", false, true));
+        lifecycleService.connected("late-session", new RoomConnection(code, memberId, "Member", false, true, RoomType.VIDEO));
 
         assertNoEvent(events, "PARTICIPANT_ONLINE", Duration.ofMillis(500));
         assertThat(roomRepository.findOnlineParticipants(code)).doesNotContain(memberId);

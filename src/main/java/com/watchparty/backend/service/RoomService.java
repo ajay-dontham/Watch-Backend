@@ -6,10 +6,13 @@ import com.watchparty.backend.dto.RoomEvent;
 import com.watchparty.backend.dto.RoomEvent.CloseReason;
 import com.watchparty.backend.dto.RoomResponse;
 import com.watchparty.backend.exception.RoomNotFoundException;
+import com.watchparty.backend.exception.RoomTypeMismatchException;
+import com.watchparty.backend.model.MusicState;
 import com.watchparty.backend.model.Participant;
 import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.model.Room;
 import com.watchparty.backend.model.RoomCode;
+import com.watchparty.backend.model.RoomType;
 import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.security.UserPrincipal;
 import com.watchparty.backend.websocket.RoomEventPublisher;
@@ -31,14 +34,17 @@ public class RoomService {
     private final RoomRepository roomRepository;
     private final RoomLifecycleService lifecycleService;
     private final PlaybackService playbackService;
+    private final MusicService musicService;
     private final RoomEventPublisher events;
     private final RoomProperties properties;
 
     public RoomService(RoomRepository roomRepository, RoomLifecycleService lifecycleService,
-                       PlaybackService playbackService, RoomEventPublisher events, RoomProperties properties) {
+                       PlaybackService playbackService, MusicService musicService, RoomEventPublisher events,
+                       RoomProperties properties) {
         this.roomRepository = roomRepository;
         this.lifecycleService = lifecycleService;
         this.playbackService = playbackService;
+        this.musicService = musicService;
         this.events = events;
         this.properties = properties;
     }
@@ -54,12 +60,16 @@ public class RoomService {
 
         for (int attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
             Room room = new Room(RoomCode.generate(), request.name().trim(), host.id(), host.displayName(), now,
-                    request.playbackControl());
+                    request.playbackControl(), request.type(), request.queueControl());
 
             if (roomRepository.create(room, hostParticipant, properties.ttl(), hostConnectDeadline)) {
                 // Nobody is connected yet: the host has until the deadline to open the WebSocket
+                boolean video = room.type() == RoomType.VIDEO;
                 return RoomResponse.of(room, List.of(hostParticipant), Set.of(), hostConnectDeadline,
-                        properties.maxParticipants(), PlaybackState.noVideo(now.toEpochMilli()));
+                        properties.maxParticipants(),
+                        video ? PlaybackState.noVideo(now.toEpochMilli()) : null,
+                        video ? null : MusicState.empty().withServerTime(now.toEpochMilli()),
+                        now.toEpochMilli());
             }
         }
         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Could not allocate a room code, please retry");
@@ -69,9 +79,20 @@ public class RoomService {
      * Joins a room by code. Joining a room you are already in is a no-op.
      * Like a host, a new member must then connect to the room's WebSocket within a grace period, or
      * their place is given up again.
+     *
+     * @param expectedType the kind of room the caller means to enter, or null for whichever it is. A room
+     *                     of the other kind is refused before anything changes: nobody takes a place
+     *                     in a music room by opening it as a video room, or the reverse
      */
-    public RoomResponse joinRoom(UserPrincipal user, String rawCode) {
+    public RoomResponse joinRoom(UserPrincipal user, String rawCode, RoomType expectedType) {
         String code = normalizeCode(rawCode);
+        if (expectedType != null) {
+            // A room's type never changes, so checking before joining cannot race with anything
+            RoomType actual = roomRepository.findByCode(code).orElseThrow(RoomNotFoundException::new).type();
+            if (actual != expectedType) {
+                throw new RoomTypeMismatchException(actual);
+            }
+        }
         Instant now = Instant.now();
         Participant participant = toParticipant(user, now);
 
@@ -116,7 +137,9 @@ public class RoomService {
                 roomRepository.findOnlineParticipants(code),
                 roomRepository.findHostGraceDeadline(code).orElse(null),
                 properties.maxParticipants(),
-                playbackService.currentState(code));
+                room.type() == RoomType.VIDEO ? playbackService.currentState(code) : null,
+                room.type() == RoomType.MUSIC ? musicService.currentState(code) : null,
+                System.currentTimeMillis());
     }
 
     private static String normalizeCode(String rawCode) {

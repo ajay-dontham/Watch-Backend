@@ -61,12 +61,17 @@ public record VideoSource(VideoSourceType type, String url, String videoId, Stri
         String title = rawTitle == null || rawTitle.isBlank() ? null : rawTitle.trim();
         String host = uri.getHost().toLowerCase(Locale.ROOT);
 
-        if (host.equals(YOUTUBE_SHORT_HOST) || YOUTUBE_HOSTS.contains(host)) {
+        if (isYouTubeHost(host)) {
             String videoId = youTubeVideoId(uri, host);
             // One canonical URL per video, whatever form of link was pasted
             return new VideoSource(VideoSourceType.YOUTUBE, "https://www.youtube.com/watch?v=" + videoId, videoId, title);
         }
         return new VideoSource(VideoSourceType.DIRECT_URL, uri.toString(), null, title);
+    }
+
+    /** Whether a (lower-case) host name is YouTube's, YouTube Music's included. */
+    public static boolean isYouTubeHost(String host) {
+        return host.equals(YOUTUBE_SHORT_HOST) || YOUTUBE_HOSTS.contains(host);
     }
 
     private static String youTubeVideoId(URI uri, String host) {

@@ -10,7 +10,7 @@ import java.util.Set;
  * Video files that can be uploaded. A file is accepted only if its extension is known AND its first
  * bytes really belong to that kind of video container, so a renamed HTML page or program is rejected.
  */
-public enum VideoFileFormat {
+public enum VideoFileFormat implements MediaFormat {
 
     MP4("mp4", "video/mp4", Container.ISO_MEDIA),
     M4V("m4v", "video/mp4", Container.ISO_MEDIA),
@@ -32,10 +32,12 @@ public enum VideoFileFormat {
         this.container = container;
     }
 
+    @Override
     public String extension() {
         return extension;
     }
 
+    @Override
     public String contentType() {
         return contentType;
     }

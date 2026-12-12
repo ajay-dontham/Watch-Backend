@@ -2,7 +2,7 @@ package com.watchparty.backend.service;
 
 import com.watchparty.backend.dto.UploadChunkResponse;
 import com.watchparty.backend.dto.UploadStatusResponse;
-import com.watchparty.backend.storage.VideoStorage.SpaceReservation;
+import com.watchparty.backend.storage.MediaStorage.SpaceReservation;
 
 import org.springframework.web.server.ResponseStatusException;
 
@@ -31,10 +31,11 @@ final class UploadSession {
     final ReentrantReadWriteLock fileLock = new ReentrantReadWriteLock();
 
     private final String uploadId;
+    private final UploadKind kind;
     private final String roomCode;
     private final UUID ownerId;
     private final String filename;
-    private final String title;
+    private final UploadTarget.Details details;
     private final long size;
     private final long chunkSize;
     private final int chunkCount;
@@ -51,13 +52,15 @@ final class UploadSession {
     private ResponseStatusException failure;
     private boolean partFileReleased;
 
-    UploadSession(String uploadId, String roomCode, UUID ownerId, String filename, String title, long size,
-                  long chunkSize, Path partFile, SpaceReservation reservation, Instant now) {
+    UploadSession(String uploadId, UploadKind kind, String roomCode, UUID ownerId, String filename,
+                  UploadTarget.Details details, long size, long chunkSize, Path partFile, SpaceReservation reservation,
+                  Instant now) {
         this.uploadId = uploadId;
+        this.kind = kind;
         this.roomCode = roomCode;
         this.ownerId = ownerId;
         this.filename = filename;
-        this.title = title;
+        this.details = details;
         this.size = size;
         this.chunkSize = chunkSize;
         this.chunkCount = (int) ((size + chunkSize - 1) / chunkSize);
@@ -68,6 +71,10 @@ final class UploadSession {
 
     String uploadId() {
         return uploadId;
+    }
+
+    UploadKind kind() {
+        return kind;
     }
 
     String roomCode() {
@@ -82,8 +89,9 @@ final class UploadSession {
         return filename;
     }
 
-    String title() {
-        return title;
+    /** The title, and for songs what the browser read from the file. */
+    UploadTarget.Details details() {
+        return details;
     }
 
     long size() {
@@ -190,13 +198,14 @@ final class UploadSession {
 
     /** The answer to a chunk while the upload is not complete yet. */
     synchronized UploadChunkResponse progress(int index) {
-        return new UploadChunkResponse(index, received.cardinality(), receivedBytes, null);
+        return UploadChunkResponse.progress(index, received.cardinality(), receivedBytes);
     }
 
     synchronized UploadStatusResponse status() {
         List<Integer> indexes = IntStream.range(0, chunkCount).filter(received::get).boxed().toList();
         return new UploadStatusResponse(uploadId, size, chunkSize, chunkCount, received.cardinality(),
-                receivedBytes, indexes, state == State.COMPLETED, result == null ? null : result.playback());
+                receivedBytes, indexes, state == State.COMPLETED,
+                result == null ? null : result.playback(), result == null ? null : result.music());
     }
 
     /**
@@ -234,7 +243,7 @@ final class UploadSession {
         }
     }
 
-    /** The part file became the stored video: nothing to delete any more, and its space is in use. */
+    /** The part file became the stored file: nothing to delete any more, and its space is in use. */
     synchronized void partFileStored() {
         reservation.close();
         partFileReleased = true;

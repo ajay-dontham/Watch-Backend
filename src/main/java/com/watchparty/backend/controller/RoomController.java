@@ -9,21 +9,20 @@ import com.watchparty.backend.dto.UploadInitResponse;
 import com.watchparty.backend.dto.UploadStatusResponse;
 import com.watchparty.backend.exception.RoomNotFoundException;
 import com.watchparty.backend.model.PlaybackState;
+import com.watchparty.backend.model.RoomType;
 import com.watchparty.backend.security.UserPrincipal;
 import com.watchparty.backend.service.ChunkedUploadService;
 import com.watchparty.backend.service.PlaybackService;
 import com.watchparty.backend.service.PlaybackService.UploadAuthorization;
 import com.watchparty.backend.service.RateLimiter;
 import com.watchparty.backend.service.RoomService;
-import com.watchparty.backend.storage.VideoStorage.StoredVideo;
+import com.watchparty.backend.storage.MediaStorage.StoredVideo;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 
 import org.springframework.core.io.Resource;
-import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -36,13 +35,13 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartHttpServletRequest;
 
 import java.io.IOException;
 import java.net.URI;
-import java.time.Duration;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -79,12 +78,17 @@ public class RoomController {
         return ResponseEntity.created(URI.create("/api/rooms/" + room.code())).body(room);
     }
 
+    /**
+     * Joins a room. With {@code ?type=VIDEO} or {@code ?type=MUSIC}, a room of the other type is refused
+     * with 409 {@code ROOM_TYPE_MISMATCH} (naming its real type) and nothing changes.
+     */
     @PostMapping("/{code}/join")
     public RoomResponse join(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
+                             @RequestParam(name = "type", required = false) RoomType type,
                              HttpServletRequest http) {
         rateLimiter.check(rateLimiter.limits().joinRoom(), "join-room", principal.id(),
                 "You are joining rooms too quickly.");
-        return lookingUp(http, () -> roomService.joinRoom(principal, code));
+        return lookingUp(http, () -> roomService.joinRoom(principal, code, type));
     }
 
     @GetMapping("/{code}")
@@ -197,32 +201,6 @@ public class RoomController {
                                                 @RequestHeader(value = HttpHeaders.RANGE, required = false) String range)
             throws IOException {
         StoredVideo video = playbackService.loadUploadedVideo(code, videoId);
-        long length = video.resource().contentLength();
-        if (range != null && !isSatisfiable(range, length)) {
-            // Spring would answer 416 with the whole file as its body; this answer has none
-            return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                    .header(HttpHeaders.CONTENT_RANGE, "bytes */" + length)
-                    .header(HttpHeaders.ACCEPT_RANGES, "bytes")
-                    .build();
-        }
-        return ResponseEntity.ok()
-                .contentType(MediaType.parseMediaType(video.format().contentType()))
-                .cacheControl(CacheControl.maxAge(Duration.ofHours(1)).cachePrivate())
-                .body(video.resource());
-    }
-
-    // A Range header Spring can serve: well formed, and every range starts inside the file
-    private static boolean isSatisfiable(String range, long length) {
-        try {
-            for (HttpRange part : HttpRange.parseRanges(range)) {
-                long start = part.getRangeStart(length);
-                if (start >= length || part.getRangeEnd(length) < start) {
-                    return false;
-                }
-            }
-            return true;
-        } catch (IllegalArgumentException e) {
-            return false; // malformed
-        }
+        return MediaResponses.stream(video.resource(), video.format().contentType(), range);
     }
 }

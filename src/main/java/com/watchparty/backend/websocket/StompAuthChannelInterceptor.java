@@ -84,7 +84,8 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
                 principal.id(),
                 principal.displayName(),
                 room.hostId().equals(principal.id()),
-                room.canControlPlayback(principal.id())
+                room.canControlPlayback(principal.id()),
+                room.type()
         ).storeIn(accessor.getSessionAttributes());
 
         accessor.setUser(principal.toAuthentication());

@@ -9,6 +9,7 @@ import com.watchparty.backend.exception.RoomNotFoundException;
 import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.model.Room;
 import com.watchparty.backend.model.RoomCode;
+import com.watchparty.backend.model.RoomType;
 import com.watchparty.backend.model.VideoFileFormat;
 import com.watchparty.backend.model.VideoSource;
 import com.watchparty.backend.model.VideoSourceType;
@@ -16,9 +17,9 @@ import com.watchparty.backend.repository.PlaybackRepository;
 import com.watchparty.backend.repository.PlaybackRepository.PlaybackUpdate;
 import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.security.UserPrincipal;
-import com.watchparty.backend.storage.VideoStorage;
-import com.watchparty.backend.storage.VideoStorage.SpaceReservation;
-import com.watchparty.backend.storage.VideoStorage.StoredVideo;
+import com.watchparty.backend.storage.MediaStorage;
+import com.watchparty.backend.storage.MediaStorage.SpaceReservation;
+import com.watchparty.backend.storage.MediaStorage.StoredVideo;
 import com.watchparty.backend.websocket.RoomConnection;
 import com.watchparty.backend.websocket.RoomEventPublisher;
 
@@ -54,6 +55,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public class PlaybackService {
 
     private static final String NOT_ALLOWED = "Only the host can control playback in this room";
+    static final String MUSIC_ROOM = "This is a music room: it plays songs, not videos";
     static final String UNSUPPORTED_FILE = "Unsupported file. Upload an MP4, M4V, MOV, WebM, MKV or OGV video";
     static final int MAX_TITLE_LENGTH = 200;
     private static final String FILE_PATH = "/video/file/";
@@ -62,7 +64,7 @@ public class PlaybackService {
 
     private final RoomRepository roomRepository;
     private final PlaybackRepository playbackRepository;
-    private final VideoStorage videoStorage;
+    private final MediaStorage mediaStorage;
     private final RoomEventPublisher events;
     private final RoomProperties properties;
     private final UploadProperties uploadProperties;
@@ -72,11 +74,11 @@ public class PlaybackService {
     private final ReentrantLock[] videoChangeLocks = new ReentrantLock[64];
 
     public PlaybackService(RoomRepository roomRepository, PlaybackRepository playbackRepository,
-                           VideoStorage videoStorage, RoomEventPublisher events, RoomProperties properties,
+                           MediaStorage mediaStorage, RoomEventPublisher events, RoomProperties properties,
                            UploadProperties uploadProperties) {
         this.roomRepository = roomRepository;
         this.playbackRepository = playbackRepository;
-        this.videoStorage = videoStorage;
+        this.mediaStorage = mediaStorage;
         this.events = events;
         this.properties = properties;
         this.uploadProperties = uploadProperties;
@@ -101,7 +103,7 @@ public class PlaybackService {
     /** An uploaded video, for streaming. The room code and video id in the URL are the only key needed. */
     public StoredVideo loadUploadedVideo(String rawCode, UUID videoId) {
         return RoomCode.normalize(rawCode)
-                .flatMap(code -> videoStorage.find(code, videoId))
+                .flatMap(code -> mediaStorage.find(code, videoId))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Video not found"));
     }
 
@@ -113,6 +115,9 @@ public class PlaybackService {
 
     /** Applies a play, pause or seek sent over the room's WebSocket connection. */
     public void apply(RoomConnection connection, PlaybackCommand command) {
+        if (connection.roomType() != RoomType.VIDEO) {
+            throw new RoomActionRefusedException(MUSIC_ROOM);
+        }
         if (!connection.canControlPlayback()) {
             throw new AccessDeniedException(NOT_ALLOWED);
         }
@@ -150,7 +155,7 @@ public class PlaybackService {
     public UploadAuthorization authorizeUpload(UserPrincipal user, String rawCode, long contentLength) {
         String code = authorizeControl(user, rawCode);
         long expected = contentLength < 0 ? uploadProperties.maxFileBytes() : contentLength;
-        SpaceReservation space = videoStorage.reserve(expected).orElseThrow(ChunkedUploadService::noSpace);
+        SpaceReservation space = mediaStorage.reserve(expected).orElseThrow(ChunkedUploadService::noSpace);
         return new UploadAuthorization(code, space);
     }
 
@@ -170,7 +175,7 @@ public class PlaybackService {
         try {
             VideoFileFormat format = VideoFileFormat.detect(file.getOriginalFilename(), firstBytes(file))
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, UNSUPPORTED_FILE));
-            videoStorage.store(code, videoId, format, file);
+            mediaStorage.store(code, videoId, format, file);
         } catch (IOException e) {
             throw new UncheckedIOException("Could not store the uploaded video", e);
         }
@@ -187,7 +192,7 @@ public class PlaybackService {
         try {
             return changeVideo(code, source, videoId, user);
         } catch (RuntimeException e) {
-            videoStorage.delete(code, videoId);
+            mediaStorage.delete(code, videoId);
             throw e;
         }
     }
@@ -206,7 +211,7 @@ public class PlaybackService {
             PlaybackState state = playbackRepository
                     .setVideo(code, source, user.id(), System.currentTimeMillis(), properties.ttl())
                     .orElseThrow(RoomNotFoundException::new);
-            replaced.filter(id -> !id.equals(newUploadId)).ifPresent(id -> videoStorage.delete(code, id));
+            replaced.filter(id -> !id.equals(newUploadId)).ifPresent(id -> mediaStorage.delete(code, id));
             events.publishPlayback(code, state);
             return state;
         } finally {
@@ -227,7 +232,8 @@ public class PlaybackService {
     }
 
     /**
-     * The caller must be in the room and allowed to control its playback. Returns the normalized room code.
+     * The caller must be in the room, the room must be a video room, and the caller must be allowed to
+     * control its playback. Returns the normalized room code.
      */
     public String authorizeControl(UserPrincipal user, String rawCode) {
         String code = RoomCode.normalize(rawCode).orElseThrow(RoomNotFoundException::new);
@@ -235,6 +241,9 @@ public class PlaybackService {
 
         if (!roomRepository.isParticipant(code, user.id())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Join the room first");
+        }
+        if (room.type() != RoomType.VIDEO) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, MUSIC_ROOM);
         }
         if (!room.canControlPlayback(user.id())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, NOT_ALLOWED);

@@ -35,6 +35,9 @@ public class SecurityConfig {
                         // unguessable video id in the URL (only told to room members) is the key
                         .requestMatchers(HttpMethod.GET, "/api/rooms/*/video/file/*").permitAll()
                         .requestMatchers(HttpMethod.HEAD, "/api/rooms/*/video/file/*").permitAll()
+                        // Uploaded songs: the same, for an <audio> element
+                        .requestMatchers(HttpMethod.GET, "/api/rooms/*/music/file/*").permitAll()
+                        .requestMatchers(HttpMethod.HEAD, "/api/rooms/*/music/file/*").permitAll()
                         // The address itself: a note that the API is running (HomeController)
                         .requestMatchers(HttpMethod.GET, "/").permitAll()
                         // /error must be public, otherwise unexpected errors (500) are reported as 401

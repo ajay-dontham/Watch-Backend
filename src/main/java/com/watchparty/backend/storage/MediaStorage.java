@@ -1,5 +1,6 @@
 package com.watchparty.backend.storage;
 
+import com.watchparty.backend.model.MediaFormat;
 import com.watchparty.backend.model.VideoFileFormat;
 
 import org.springframework.core.io.Resource;
@@ -12,11 +13,13 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Where uploaded videos are kept. Files belong to a room and are stored exactly as uploaded.
- * {@link LocalVideoStorage} keeps them on this machine's disk; a cloud implementation
- * (S3 and the like) can replace it without touching the rest of the application.
+ * Where uploaded files are kept: a video room's videos and a music room's songs. Files belong to a
+ * room, are named by an unguessable id, and are stored exactly as uploaded (never converted).
+ * {@link LocalMediaStorage} keeps them on this machine's disk; an object store (S3, Cloudflare R2
+ * and the like) can replace it without touching the rest of the application: the key of a file is
+ * its room, id and format.
  */
-public interface VideoStorage {
+public interface MediaStorage {
 
     /** An uploaded video ready to be served. */
     record StoredVideo(Resource resource, VideoFileFormat format) {
@@ -38,10 +41,10 @@ public interface VideoStorage {
      */
     Optional<SpaceReservation> reserve(long bytes);
 
-    void store(String roomCode, UUID videoId, VideoFileFormat format, MultipartFile file) throws IOException;
+    void store(String roomCode, UUID fileId, MediaFormat format, MultipartFile file) throws IOException;
 
     /** Moves a file that arrived in parts (see {@link #newPartFile}) into place, exactly as it was received. */
-    void store(String roomCode, UUID videoId, VideoFileFormat format, Path partFile) throws IOException;
+    void store(String roomCode, UUID fileId, MediaFormat format, Path partFile) throws IOException;
 
     /** A new, empty file for an upload that arrives in parts, which are written at their own positions. */
     Path newPartFile(String uploadId) throws IOException;
@@ -52,14 +55,28 @@ public interface VideoStorage {
     /** Deletes every part file. Only for startup, when no upload can be in progress. */
     void deleteAllPartFiles();
 
+    /** A video of the room, whatever its format. */
     Optional<StoredVideo> find(String roomCode, UUID videoId);
+
+    /** A file of the room stored in a known format (a song: its format is in its record). */
+    Optional<Resource> findFile(String roomCode, UUID fileId, MediaFormat format);
 
     /** Deletes one video of the room (best effort). */
     void delete(String roomCode, UUID videoId);
 
-    /** Deletes every video of the room (best effort). */
-    void deleteRoom(String roomCode);
+    /** Deletes one file of the room stored in a known format (best effort). */
+    void delete(String roomCode, UUID fileId, MediaFormat format);
 
-    /** Codes of the rooms that currently have stored videos. */
-    Set<String> roomsWithVideos();
+    /**
+     * Deletes every file of the room, videos and songs (best effort).
+     *
+     * @return whether the room had files stored
+     */
+    boolean deleteRoom(String roomCode);
+
+    /** Codes of the rooms that currently have stored files. */
+    Set<String> roomsWithFiles();
+
+    /** How many bytes the room's stored files take up together. */
+    long bytesStored(String roomCode);
 }

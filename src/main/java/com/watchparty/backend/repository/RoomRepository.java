@@ -52,7 +52,8 @@ public class RoomRepository {
         }
     }
 
-    // The lifecycle scripts all take KEYS: room, participants, hostSessions, closingIndex, playback, chat, sessions
+    // The lifecycle scripts all take KEYS: room, participants, hostSessions, closingIndex, playback, chat, sessions,
+    // music
 
     // ARGV: roomJson, hostId, hostJson, ttlSeconds, code, hostConnectDeadlineMillis
     // Returns 1 if created, 0 if the code is already taken
@@ -61,7 +62,7 @@ public class RoomRepository {
               return 0
             end
             redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[4])
-            redis.call('DEL', KEYS[2], KEYS[3], KEYS[5], KEYS[6], KEYS[7])
+            redis.call('DEL', KEYS[2], KEYS[3], KEYS[5], KEYS[6], KEYS[7], KEYS[8])
             redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
             redis.call('EXPIRE', KEYS[2], ARGV[4])
             -- the host must connect over WebSocket before this deadline, or the room is closed
@@ -104,7 +105,7 @@ public class RoomRepository {
             local wasOffline = redis.call('SCARD', KEYS[3]) == 0
             redis.call('SADD', KEYS[3], ARGV[1])
             redis.call('ZREM', KEYS[4], ARGV[3])
-            for _, i in ipairs({1, 2, 3, 5, 6, 7}) do
+            for _, i in ipairs({1, 2, 3, 5, 6, 7, 8}) do
               redis.call('EXPIRE', KEYS[i], ARGV[2])
             end
             if wasOffline then
@@ -140,7 +141,7 @@ public class RoomRepository {
               return 0
             end
             local existed = redis.call('EXISTS', KEYS[1])
-            redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[5], KEYS[6], KEYS[7])
+            redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[5], KEYS[6], KEYS[7], KEYS[8])
             return existed
             """, Long.class);
 
@@ -148,7 +149,7 @@ public class RoomRepository {
     // Returns 1 if the room existed
     private static final RedisScript<Long> DELETE_ROOM = RedisScript.of("""
             local existed = redis.call('EXISTS', KEYS[1])
-            redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[5], KEYS[6], KEYS[7])
+            redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[5], KEYS[6], KEYS[7], KEYS[8])
             redis.call('ZREM', KEYS[4], ARGV[1])
             return existed
             """, Long.class);

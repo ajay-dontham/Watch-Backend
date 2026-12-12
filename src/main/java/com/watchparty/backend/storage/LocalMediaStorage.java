@@ -1,12 +1,14 @@
 package com.watchparty.backend.storage;
 
 import com.watchparty.backend.config.UploadProperties;
+import com.watchparty.backend.model.MediaFormat;
 import com.watchparty.backend.model.RoomCode;
 import com.watchparty.backend.model.VideoFileFormat;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Component;
 import org.springframework.util.FileSystemUtils;
 import org.springframework.web.multipart.MultipartFile;
@@ -24,7 +26,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Keeps uploaded videos on local disk as {@code <dir>/<ROOM CODE>/<video id>.<extension>}, and
+ * Keeps uploaded videos and songs on local disk as {@code <dir>/<ROOM CODE>/<file id>.<extension>}, and
  * uploads that arrive in parts as {@code <dir>/tmp/<upload id>.part} until they are complete.
  * Room codes, video ids and upload ids are validated or generated before they get here, so they
  * are safe to use in paths.
@@ -33,9 +35,9 @@ import java.util.stream.Stream;
  * (notably on Windows). Whatever is left behind is removed by the periodic cleanup of closed rooms.
  */
 @Component
-public class LocalVideoStorage implements VideoStorage {
+public class LocalMediaStorage implements MediaStorage {
 
-    private static final Logger log = LoggerFactory.getLogger(LocalVideoStorage.class);
+    private static final Logger log = LoggerFactory.getLogger(LocalMediaStorage.class);
 
     // Never fill the disk completely
     private static final long MIN_FREE_BYTES = 1024L * 1024 * 1024;
@@ -47,7 +49,7 @@ public class LocalVideoStorage implements VideoStorage {
     // whole size here although half of it already uses the disk.
     private long reservedBytes;
 
-    public LocalVideoStorage(UploadProperties properties) {
+    public LocalMediaStorage(UploadProperties properties) {
         this.root = properties.dir().toAbsolutePath().normalize();
         this.partsDir = root.resolve("tmp");
         try {
@@ -55,7 +57,7 @@ public class LocalVideoStorage implements VideoStorage {
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot create the upload folder " + root, e);
         }
-        log.info("Uploaded videos are stored in {}", root);
+        log.info("Uploaded videos and songs are stored in {}", root);
     }
 
     @Override
@@ -84,17 +86,17 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
-    public void store(String roomCode, UUID videoId, VideoFileFormat format, MultipartFile file) throws IOException {
+    public void store(String roomCode, UUID fileId, MediaFormat format, MultipartFile file) throws IOException {
         Path roomDir = Files.createDirectories(roomDir(roomCode));
         // transferTo(File) lets the server move its temporary file instead of copying it again
-        file.transferTo(roomDir.resolve(fileName(videoId, format)).toFile());
+        file.transferTo(roomDir.resolve(fileName(fileId, format)).toFile());
     }
 
     @Override
-    public void store(String roomCode, UUID videoId, VideoFileFormat format, Path partFile) throws IOException {
+    public void store(String roomCode, UUID fileId, MediaFormat format, Path partFile) throws IOException {
         Path roomDir = Files.createDirectories(roomDir(roomCode));
         // Same disk: a rename, not a copy
-        Files.move(partFile, roomDir.resolve(fileName(videoId, format)), StandardCopyOption.ATOMIC_MOVE);
+        Files.move(partFile, roomDir.resolve(fileName(fileId, format)), StandardCopyOption.ATOMIC_MOVE);
     }
 
     @Override
@@ -141,6 +143,22 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
+    public Optional<Resource> findFile(String roomCode, UUID fileId, MediaFormat format) {
+        Path file = roomDir(roomCode).resolve(fileName(fileId, format));
+        return Files.isRegularFile(file) ? Optional.of(new FileSystemResource(file)) : Optional.empty();
+    }
+
+    @Override
+    public void delete(String roomCode, UUID fileId, MediaFormat format) {
+        Path file = roomDir(roomCode).resolve(fileName(fileId, format));
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            log.debug("Could not delete {} yet", file, e);
+        }
+    }
+
+    @Override
     public void delete(String roomCode, UUID videoId) {
         for (VideoFileFormat format : VideoFileFormat.values()) {
             Path file = roomDir(roomCode).resolve(fileName(videoId, format));
@@ -153,16 +171,36 @@ public class LocalVideoStorage implements VideoStorage {
     }
 
     @Override
-    public void deleteRoom(String roomCode) {
+    public boolean deleteRoom(String roomCode) {
         try {
-            FileSystemUtils.deleteRecursively(roomDir(roomCode));
+            return FileSystemUtils.deleteRecursively(roomDir(roomCode));
         } catch (IOException e) {
             log.debug("Could not delete the videos of room {} yet", roomCode, e);
+            return true; // it has files, which will be deleted later
         }
     }
 
     @Override
-    public Set<String> roomsWithVideos() {
+    public long bytesStored(String roomCode) {
+        Path dir = roomDir(roomCode);
+        if (!Files.isDirectory(dir)) {
+            return 0;
+        }
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(Files::isRegularFile).mapToLong(file -> {
+                try {
+                    return Files.size(file);
+                } catch (IOException e) {
+                    return 0; // deleted meanwhile
+                }
+            }).sum();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public Set<String> roomsWithFiles() {
         try (Stream<Path> dirs = Files.list(root)) {
             return dirs.filter(Files::isDirectory)
                     .map(dir -> dir.getFileName().toString())
@@ -178,7 +216,7 @@ public class LocalVideoStorage implements VideoStorage {
         return root.resolve(roomCode);
     }
 
-    private static String fileName(UUID videoId, VideoFileFormat format) {
-        return videoId + "." + format.extension();
+    private static String fileName(UUID fileId, MediaFormat format) {
+        return fileId + "." + format.extension();
     }
 }

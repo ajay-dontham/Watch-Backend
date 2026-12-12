@@ -1,5 +1,7 @@
 package com.watchparty.backend.websocket;
 
+import com.watchparty.backend.model.RoomType;
+
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -8,13 +10,16 @@ import java.util.UUID;
  * What a WebSocket session is connected to and may do, decided once when the STOMP CONNECT frame is
  * authenticated and kept in the session attributes. Room settings never change after creation, so
  * message handlers can trust this without asking Redis again.
+ *
+ * @param roomType VIDEO or MUSIC: which kind of playback messages the room accepts
  */
 public record RoomConnection(
         String roomCode,
         UUID userId,
         String displayName,
         boolean host,
-        boolean canControlPlayback
+        boolean canControlPlayback,
+        RoomType roomType
 ) {
 
     static final String SESSION_ATTRIBUTE = RoomConnection.class.getName();

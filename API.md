@@ -41,11 +41,11 @@ A registered user's session lasts 30 days and a guest's 12 hours; every refresh 
 
 | Call | Body | Returns |
 |---|---|---|
-| `POST /api/rooms` | `{name, playbackControl?}` | `201` Room |
-| `POST /api/rooms/{code}/join` | none | Room. `404` unknown code, `409` room full. Joining a room you are already in changes nothing |
+| `POST /api/rooms` | `{name, playbackControl?, type?, queueControl?}` | `201` Room |
+| `POST /api/rooms/{code}/join?type=VIDEO\|MUSIC` (`type` optional) | none | Room. `404` unknown code, `409` room full, `409` with `code: "ROOM_TYPE_MISMATCH"` when `type` is given and the room is the other type (nothing changes). Joining a room you are already in changes nothing |
 | `GET /api/rooms/{code}` | none | Room (members only, otherwise `403`). `404` unknown code |
 | `POST /api/rooms/{code}/leave` | none | `204`. If the host leaves, the room closes for everyone |
-| `PUT /api/rooms/{code}/video` | `{url, title?}` | PlaybackState. `400` unusable link, `403` not allowed |
+| `PUT /api/rooms/{code}/video` | `{url, title?}` | PlaybackState. `400` unusable link, `403` not allowed, `409` a music room |
 | `POST /api/rooms/{code}/video/upload` | multipart form: `file`, optional `title` | PlaybackState. `400` not a supported video, `403` not allowed, `413` too large |
 | `POST /api/rooms/{code}/video/upload/init` | `{filename, title?, size}` | `{uploadId, chunkSize, chunkCount}`: starts a chunked upload (below). `400` not a video name, `403` not allowed, `413` too large, `429` too many uploads in progress, `507` no disk space |
 | `PUT /api/rooms/{code}/video/upload/{uploadId}/chunks/{index}` | the chunk's bytes, `Content-Type: application/octet-stream` | `{index, uploadedChunks, uploadedBytes, playback}`; `playback` (the room's new PlaybackState) only from the chunk that completed the file. `400` wrong length or index, or not a video, `404` unknown upload, `411` no length |
@@ -53,10 +53,27 @@ A registered user's session lasts 30 days and a guest's 12 hours; every refresh 
 | `DELETE /api/rooms/{code}/video/upload/{uploadId}` | none | `204`: the upload is given up and what arrived is deleted |
 | `GET /api/rooms/{code}/video/file/{id}` | none, **no token needed** | the uploaded file, with byte-range support (`206`; `416` with no body for a range past the end). `HEAD` works too |
 
+- `type`: `VIDEO` (default: a watch party) or `MUSIC` (a music party). Chosen at creation and never changed.
+  Rooms created before room types existed are `VIDEO` rooms. The `video` endpoints and the video
+  `playback` WebSocket messages refuse music rooms (`409` over REST, a refusal on `/user/queue/errors` over
+  the WebSocket).
 - `playbackControl`: `EVERYONE` (default, any member can choose the video and play/pause/seek) or `HOST_ONLY`.
+- `queueControl` (music rooms only): who may add songs to the queue, `EVERYONE` or `HOST_ONLY` (the host always
+  may). Not given: the same as `playbackControl`, which is how adding songs worked before this setting existed, so
+  older clients and rooms keep their rules. A room's details carry it for music rooms only. So a host can let
+  everyone suggest songs while only they control the music (`playbackControl: HOST_ONLY, queueControl: EVERYONE`).
 - Room codes are 6 characters, not case-sensitive. A room holds at most 4 people.
 - `PUT .../video` accepts a direct video URL (mp4, webm, HLS...) or any YouTube link; the type is detected.
 - Whichever way a video is chosen, playback restarts paused at 0 and the new state is broadcast to the room.
+
+**Room type when joining.** A client that opens a room from a type-specific address (`/rooms/{code}` for
+videos, `/music/{code}` for music in the web app) sends `?type=`. If the room is the other type the answer is
+
+```json
+{ "status": 409, "detail": "This code belongs to a music room", "code": "ROOM_TYPE_MISMATCH", "roomType": "MUSIC" }
+```
+
+and the caller is **not** added to the room, so they can be sent to the right address, which joins it.
 
 **Uploads.** Anyone who may control playback (guests included) can upload an MP4, M4V, MOV, WebM, MKV or OGV
 file of up to 2 GB. It is stored and served exactly as uploaded, so quality is untouched. A room keeps one
@@ -96,7 +113,7 @@ Room:
 
 ```json
 {
-  "code": "7A4GLQ", "name": "Friday Movie Night",
+  "code": "7A4GLQ", "name": "Friday Movie Night", "type": "VIDEO",
   "hostId": "3a28...", "hostName": "Asha", "createdAt": "2026-11-26T06:30:00Z",
   "playbackControl": "EVERYONE", "maxParticipants": 4,
   "participants": [
@@ -104,15 +121,17 @@ Room:
   ],
   "hostOnline": false,
   "hostGraceDeadline": "2026-11-26T06:31:10.250Z",
-  "playback": { "...PlaybackState, see section 4..." }
+  "playback": { "...PlaybackState, see section 4 (VIDEO rooms only)..." },
+  "serverTime": 1764138670250
 }
 ```
 
 - `participants[].online`: whether that person has an open WebSocket connection to the room right now.
 - `hostOnline` and `hostGraceDeadline`: whether the host is connected and, while they are not, when the room
   closes unless they (re)connect. `hostGraceDeadline` is absent while the host is connected. It is the server's
-  time: compare it with `playback.serverTime` (the server's clock at this response) or with the clock offset
-  from section 4, not with the device's own clock.
+  time: compare it with `serverTime` (the server's clock at this response, epoch milliseconds) or with the
+  clock offset from section 4, not with the device's own clock.
+- `playback` is present in video rooms only.
 
 **Host-controlled lifetime.** A room only lives while its host is connected to the WebSocket. After creating
 a room, the host must connect within 30 seconds. If the host's last connection drops, the room closes
@@ -123,6 +142,177 @@ connection dropped, or who joined and never connected, is removed from the room 
 (`app.room.participant-grace-period`). The room gets `PARTICIPANT_LEFT` and the place is free. They can join
 again like anyone else; until they do, their WebSocket connection is refused with "Join the room before
 connecting". The host is never removed this way: their room closes instead.
+
+## 2b. Music rooms: the queue (REST)
+
+| Call | Body | Returns |
+|---|---|---|
+| `POST /api/rooms/{code}/music/resolve` | `{url}` | TrackPreview: what the link is, without adding it. `400` a link this app does not recognise |
+| `POST /api/rooms/{code}/music/queue` | `{url}` | MusicState after adding the song at the end. `400` not playable (with the reason), `403` not in the room or not allowed, `409` a video room, the queue is full, or the same song from the same person a moment ago |
+| `DELETE /api/rooms/{code}/music/queue/{trackId}` | – | MusicState without the song. `403` not allowed (see below), `404` not in the queue (any more) |
+| `PUT /api/rooms/{code}/music/queue/{trackId}/position` | `{after}` | MusicState with the song right after song `after`, or at the top (`after` null or left out). `400` after itself, `403` not the host, `404` the song is not in the queue, `409` the song `after` is not in it (any more) |
+
+**Who may do what with the queue** (the backend checks every request; the web app only shows what is allowed):
+
+| | Host | Others |
+|---|---|---|
+| Look up and add songs (links and uploads) | yes | when `queueControl` is `EVERYONE` |
+| Remove a song | any | the songs they added themselves |
+| Remove the song that is playing | yes | only if they may also control playback (`playbackControl: EVERYONE`): removing it skips it |
+| Change the order | yes | no |
+| Play, pause, seek, change songs (section 4b) | yes | when `playbackControl` is `EVERYONE` |
+
+- Every change is stored with a compare-and-set on the room's music (retried when someone else changed it at the
+  same moment, so simultaneous changes are all kept) and broadcast to the room with the complete state:
+  `MUSIC_QUEUE_UPDATED`, or `MUSIC_TRACK_CHANGED` when the song that was playing was removed. That moves the room
+  on, from the start: to the song that followed it, playing if the room was; after the last song, back to the one
+  before, paused; with nothing left, to no song.
+- Repeats and conflicts: removing a song twice answers `404` the second time and changes nothing. A move names the
+  song to go after, not a position, so songs added or removed by others at the same moment cannot send it to the
+  wrong place; asking for where the song already is answers the state as it is and tells nobody.
+- Removing an uploaded song also deletes its file and marks its record deleted (its address then answers `404`).
+
+**Links.** `url` may be:
+
+| Provider | Accepted forms | Played by |
+|---|---|---|
+| YouTube | `youtube.com/watch?v=`, `youtu.be/`, `/shorts/`, `/embed/`, `m.youtube.com` | YouTube's IFrame Player (visible) |
+| YouTube Music | `music.youtube.com/watch?v=` | the same YouTube player |
+| Spotify | `open.spotify.com/track/<id>` (also `/intl-xx/`, `/embed/`), `spotify:track:<id>`; single songs only | Spotify's embedded player: full songs for listeners signed in to Spotify in that browser, 30-second previews for everyone else (measured) |
+| Audio file | `https://…/<name>.mp3` (also m4a, aac, wav, flac, ogg, oga, opus), https only | the browser's `<audio>` element, from the original file |
+| JioSaavn, Apple Music | recognised | **not playable**: the preview says why, adding is refused |
+
+The server never fetches, proxies or converts music. Its only outbound calls are to the providers' official,
+keyless metadata endpoints (`https://www.youtube.com/oembed`, `https://open.spotify.com/oembed`), built by the
+server on those fixed hosts, with a 4 s timeout, no redirects and a 64 kB answer limit. Answers are cached for
+24 hours (a song that does not exist: 1 hour). YouTube gives the title, the channel (used as the artist, without a
+"- Topic" suffix) and a thumbnail, and says whether a video exists or may be embedded; Spotify gives the title
+and cover only. Artwork is kept only from the providers' image hosts over https. A provider that cannot be reached
+does not stop a song: it is added with a plain title ("YouTube video", "Spotify song").
+
+Known and accepted (reviewed in Phase 10): an audio file link is played by every listener's browser straight from where
+it is, so whoever runs that address sees the listeners' IP addresses and browsers, as with any link shared in a chat
+(the server never fetches or relays music, by design). And the music endpoints answer `404` for a room code that does
+not exist and `403`/`409` for one that does, limited per person but not by the unknown-room limit of section 5; with
+about a billion possible codes this does not make guessing rooms practical.
+
+TrackPreview:
+
+```json
+{ "provider": "SPOTIFY", "url": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "playable": true,
+  "title": "Never Gonna Give You Up", "artworkUrl": "https://image-cdn-ak.spotifycdn.com/image/ab67…" }
+{ "provider": "JIOSAAVN", "url": "https://www.jiosaavn.com/song/…", "playable": false,
+  "reason": "JioSaavn songs can't be played here: JioSaavn does not let other sites play its music." }
+```
+
+MusicState (in a music room's details as `music`, in every music message, and in the answer to adding):
+
+```json
+{
+  "queue": [{
+    "id": "35a86cc0-…", "title": "Never Gonna Give You Up", "artist": "Rick Astley",
+    "artworkUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+    "source": { "provider": "YOUTUBE_MUSIC", "url": "https://music.youtube.com/watch?v=dQw4w9WgXcQ", "providerId": "dQw4w9WgXcQ" },
+    "addedBy": "7f51…", "addedByName": "Asha", "addedAt": "2026-12-09T02:16:36.138Z"
+  }],
+  "currentTrackId": "35a86cc0-…", "playing": false, "positionMs": 0, "playbackRate": 1.0,
+  "updatedAt": 1796782596138, "updatedBy": "7f51…",
+  "playbackVersion": 1, "queueVersion": 1, "serverTime": 1796782596145
+}
+```
+
+- The first song added to an empty room becomes its current song, paused at the start (`playbackVersion` goes up).
+  Every change to the queue raises `queueVersion`. A client keeps the state with the higher versions.
+- A queue holds at most 100 songs (`app.music.max-queue-size`). Missing fields (`artist`, `album`, `artworkUrl`,
+  `durationMs`) are simply not known.
+
+## 2c. Music rooms: uploading songs (REST)
+
+The same chunked protocol as videos (section 2), under `/music/upload`:
+
+| Call | Body | Returns |
+|---|---|---|
+| `POST /api/rooms/{code}/music/upload/init` | `{filename, size, title?, artist?, album?, durationMs?}` | `{uploadId, chunkSize, chunkCount}`. `400` not an audio file name (or a bad duration), `403` not allowed, `409` a video room or the queue is full, `413` over 500 MB or more than the room's songs may take up, `429` too many uploads in progress, `507` no disk space |
+| `PUT /api/rooms/{code}/music/upload/{uploadId}/chunks/{index}` | the chunk's bytes, `Content-Type: application/octet-stream`, optionally `Content-Digest: sha-256=:<base64>:` | `{index, uploadedChunks, uploadedBytes, playback: null}`; the chunk that completes the file adds `music` (the room's MusicState, the song now in its queue). `400` with `code: "CHUNK_DIGEST_MISMATCH"` when the bytes do not match the digest: send the chunk again |
+| `GET /api/rooms/{code}/music/upload/{uploadId}` | none | which chunks arrived, and `complete` + `music` once finished |
+| `DELETE /api/rooms/{code}/music/upload/{uploadId}` | none | `204`: given up, what arrived is deleted |
+| `GET /api/rooms/{code}/music/file/{id}` | none, **no token needed** | the song exactly as uploaded, with byte ranges (`206`), served as `audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/wav`, `audio/flac` or `audio/ogg` |
+
+- Accepted: MP3, M4A, AAC (ADTS), WAV, FLAC, OGG, OGA and Opus, checked by extension **and** by the file's first
+  bytes (a renamed page is refused at its first chunk). Up to 500 MB (`app.music.max-upload-bytes`). Who may add
+  songs may upload them.
+- **Room limits**, checked when the upload starts (before a byte is sent) and again before the file is kept: the
+  queue has room for another song, and the room's uploaded songs together stay within 2 GB
+  (`app.music.max-room-bytes`), so one room cannot fill the disk every room shares (`413`, saying how much is left).
+- The file address is answered from the disk alone, never asking the database: a song's file is there exactly
+  while the song is (it is deleted when the song is removed or the room closes).
+- **Original quality.** Nothing is converted: the stored file is the uploaded one, byte for byte, and is served
+  as it is (the browser decodes it). Chunks are streamed to disk and the file is never read into memory.
+- **Integrity.** Every chunk that carries a `Content-Digest` is checked against the bytes that arrived (worked out
+  while writing); one that does not match is not counted. Once the last chunk arrived the server checks the file
+  again (its exact size, its type from its first bytes), works out the whole file's SHA-256 by reading it from
+  disk, and keeps it with the file's description.
+- **Description in PostgreSQL** (table `audio_files`): id, room, original file name (a name, never a path), object
+  key (`<ROOM>/<id>.<extension>`), size, MIME type, SHA-256, duration, title, artist, album, who uploaded it and
+  when, and when it was deleted. Title, artist, album and duration are what the uploader's browser read from the
+  file's own tags and decoder; without them the title is the file name.
+- Starting the same file again (same name and size, by the same person, while the first upload is under way) answers
+  with the upload already in progress instead of a second one.
+- An uploaded song lives as long as its room: when the room closes the file is deleted and its record is marked
+  deleted (`deletedAt`).
+
+## 2d. Music rooms: lyrics (REST)
+
+| Call | Returns |
+|---|---|
+| `GET /api/rooms/{code}/music/lyrics/{trackId}` | LyricsResponse for a song in the room's queue. `403` not in the room, `404` not in the queue, `409` a video room |
+
+Anyone in the room may ask. Optional query parameters:
+
+- `durationMs`: the length the listener's player measured. It is used when the song does not say how long it is
+  (uploads do), and ignored for Spotify songs, whose player may only know a 30-second preview.
+- `title`, `artist`: search for the song by another name, when its own found nothing (a file called `track01`, a
+  Spotify song, whose link does not say who the artist is).
+
+```json
+{ "status": "SYNCED", "lines": [{ "timeMs": 18830, "text": "We're no strangers to love" }], "source": "LRCLIB" }
+{ "status": "PLAIN", "plain": "We're no strangers to love\nYou know the rules…", "source": "LRCLIB" }
+{ "status": "INSTRUMENTAL", "source": "LRCLIB" }
+{ "status": "NOT_FOUND" }
+{ "status": "UNAVAILABLE" }
+```
+
+- `SYNCED` lines are in time order; a line with empty `text` is a moment without words. `PLAIN` lyrics are not
+  timed, and must not be shown as if they were. `UNAVAILABLE`: the provider could not be asked just now; try again.
+  Show `source` with the lyrics.
+- Lyrics come from **LRCLIB** (`https://lrclib.net`), a free, crowd-sourced database with an open API, chosen in
+  Phase 1 knowing that its lyrics are not licensed. It sits behind `LyricsProvider`, so a licensed provider can replace
+  it with one class. Only the song's title, artist, album and length are sent, never anything about the room or its
+  people.
+- How a song is found: first by its exact signature (`/api/get`: title, artist, album, length within 2 s), then by a
+  search (`/api/search`), from which only a song with the same title (compared without case, accents, punctuation or
+  featured artists) and the same artist is taken, the closest in length. Titles as video sites name songs are cut
+  down first ("Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)" by "Rick Astley" is looked up as
+  "Never Gonna Give You Up"; a channel's "VEVO" is dropped; a file named "Artist - Song" gives both).
+- Timed lyrics are only given as `SYNCED` when they belong to this recording: when the song's length is unknown, or
+  within 2 seconds of the one LRCLIB knows. Otherwise (a music video with an intro, another version) only the words
+  are given, as `PLAIN`. A song without a known artist is only taken from a match of title and length; with neither
+  an artist nor a length, LRCLIB is not asked.
+- A song's answer is kept with its room (`room:{CODE}:lyrics`, one field per song, expiring like the room's keys):
+  LRCLIB is asked once per song in a room, whatever length or how often its listeners ask, and what Redis holds
+  stays bounded by the rooms that exist. `UNAVAILABLE` is not kept. A search by another name is the listener's own
+  and is never kept. When several listeners ask for the same thing at the same moment, LRCLIB is asked once, and the
+  others wait for that answer (never longer than a lookup may take).
+- The whole server sends LRCLIB at most `app.lyrics.max-requests-per-minute` requests (40 by default, under the about
+  45 a minute LRCLIB allows clients that do not name themselves); beyond it lookups answer `UNAVAILABLE` until the
+  minute has passed. After a `429` LRCLIB is not asked again for as long as its `Retry-After` says (at most 10
+  minutes). Each request, all of it, has 10 s (`app.lyrics.timeout`; measured on 12 December 2026: 0.4 s to 15 s,
+  slowest for a song it has not been asked about lately) and an answer of at most 1 MB.
+- Limits on what is kept: timed lyrics up to 2,000 lines and 20,000 characters, a line sung at most 50 times,
+  plain lyrics up to 20,000 characters; control characters and invisible text-direction characters are removed.
+- LRCLIB asks every client to name itself. Set `LYRICS_USER_AGENT` to your app's name, version and a homepage or
+  email address (default `WatchParty/1.0`); clients that do not name themselves get a lower limit (about 45 requests
+  a minute per address). `LYRICS_ENABLED=false` switches lyrics off: every song then answers `NOT_FOUND`.
 
 ## 3. WebSocket (STOMP)
 
@@ -143,11 +333,14 @@ const client = new Client({
   onConnect: () => {
     client.subscribe(`/topic/rooms/${code}`, m => onRoomEvent(JSON.parse(m.body)));
     client.subscribe(`/topic/rooms/${code}/playback`, m => onPlayback(JSON.parse(m.body)));
+    // Music rooms: MusicEvent { type, roomCode, actorId, timestamp, music | playback } (section 4b)
+    client.subscribe(`/topic/rooms/${code}/music`, m => onMusic(JSON.parse(m.body)));
     client.subscribe(`/topic/rooms/${code}/chat`, m => onChat(JSON.parse(m.body)));
     client.subscribe('/user/queue/errors', m => onError(JSON.parse(m.body)));
     client.subscribe('/user/queue/time', m => onTime(JSON.parse(m.body)));
     client.subscribe(`/app/rooms/${code}/playback`, m => onPlayback(JSON.parse(m.body))); // current state, once
     client.subscribe(`/app/rooms/${code}/chat`, m => onHistory(JSON.parse(m.body)));      // chat history, once
+    client.subscribe(`/app/rooms/${code}/music`, m => onMusic(JSON.parse(m.body)));       // music rooms: MUSIC_STATE_SYNC, once
   },
 });
 client.activate();
@@ -157,12 +350,18 @@ client.activate();
 |---|---|---|
 | receive | `/topic/rooms/{code}` | RoomEvent |
 | receive | `/topic/rooms/{code}/playback` | PlaybackState, after every change |
+| receive | `/topic/rooms/{code}/music` | MusicEvent (music rooms), after every change |
 | receive | `/topic/rooms/{code}/chat` | ChatMessage |
 | receive | `/user/queue/errors` | `{message, destination}` when one of your messages was rejected; `destination` is where you sent it, e.g. `/app/rooms/7A4GLQ/playback` |
 | receive | `/user/queue/time` | `{clientTime, serverTime}` reply to a time request |
 | subscribe once | `/app/rooms/{code}/playback` | the current PlaybackState |
 | subscribe once | `/app/rooms/{code}/chat` | array of recent ChatMessages, oldest first (up to 100) |
-| send | `/app/rooms/{code}/playback` | PlaybackCommand |
+| subscribe once | `/app/rooms/{code}/music` | MusicEvent `MUSIC_STATE_SYNC` with the current MusicState (music rooms) |
+| send | `/app/rooms/{code}/playback` | PlaybackCommand (video rooms) |
+| send | `/app/rooms/{code}/music/playback` | MusicPlaybackCommand (music rooms) |
+| send | `/app/rooms/{code}/music/track` | MusicTrackCommand (music rooms) |
+| send | `/app/rooms/{code}/music/ended` | MusicEndedCommand (music rooms) |
+| send | `/app/rooms/{code}/music/buffering` | `{buffering}` (music rooms) |
 | send | `/app/rooms/{code}/chat` | `{text}` (1-500 chars) |
 | send | `/app/rooms/{code}/time` | `{clientTime}` |
 
@@ -252,6 +451,82 @@ A command without `version` is always applied.
 
 In `HOST_ONLY` rooms, hide the controls for non-hosts; their commands are answered on `/user/queue/errors`.
 
+## 4b. Synchronized playback in music rooms
+
+The same model as section 4, on the room's MusicState (section 2b): the server holds the room's music,
+stamps every change with its clock (`updatedAt`) and a new `playbackVersion`, and broadcasts the complete
+state. Where the current song is right now:
+`positionMs + (playing ? (serverNow - updatedAt) * playbackRate : 0)`. Video rooms refuse these messages, and
+music rooms refuse section 4's ("This is a music room: it plays songs, not videos").
+
+MusicEvent, on `/topic/rooms/{code}/music`. A change to the queue carries the complete state (`music`); a change to
+the playback alone (play, pause, seek, a change of song) carries the playback without the queue (`playback`: every
+field of MusicState but `queue`), so a long queue is not sent to everyone several times a second while someone drags
+the seek bar:
+
+```json
+{"type": "MUSIC_QUEUE_UPDATED", "roomCode": "7A4GLQ", "actorId": "3a28...", "timestamp": "...", "music": { MusicState }}
+{"type": "MUSIC_PLAY", "roomCode": "7A4GLQ", "actorId": "3a28...", "timestamp": "...",
+ "playback": {"currentTrackId": "35a8...", "playing": true, "positionMs": 12000, "playbackRate": 1.0,
+              "updatedAt": 1796782596138, "updatedBy": "3a28...", "playbackVersion": 7, "queueVersion": 3,
+              "serverTime": 1796782596145}}
+{"type": "MUSIC_BUFFERING", "roomCode": "7A4GLQ", "actorId": "3a28...", "timestamp": "...", "buffering": true}
+```
+
+A client merges a `playback` into the music it has (keeping its queue). If the playback's `queueVersion` is newer
+than the client's queue, a change to the queue was missed: ask for the room again (`GET /api/rooms/{code}`).
+
+| `type` | When |
+|---|---|
+| `MUSIC_PLAY`, `MUSIC_PAUSE` | someone played or paused (`MUSIC_PAUSE` also after the last song ended) |
+| `MUSIC_SEEK` | someone moved within the song, or started the current song over |
+| `MUSIC_TRACK_CHANGED` | the room is on another song (also when the first song is added, or the song playing is removed) |
+| `MUSIC_QUEUE_UPDATED` | a song was added, removed or moved (section 2b) |
+| `MUSIC_STATE_SYNC` | only as the answer to subscribing to `/app/rooms/{code}/music`: the state as it is |
+| `MUSIC_BUFFERING` | someone's player is waiting for data (`buffering: true`) or no longer; no `music`, nothing stored |
+
+Joining, leaving, going and coming back are the room's own events (`PARTICIPANT_JOINED`, `PARTICIPANT_LEFT`,
+`PARTICIPANT_OFFLINE`, `PARTICIPANT_ONLINE`, section 3), the same in both kinds of room.
+
+Commands (only from people who may control playback; in a `HOST_ONLY` room, the host. Buffering: anyone):
+
+```json
+// /app/rooms/{code}/music/playback: play, pause, seek in the current song. Always what the player is doing now
+{"trackId": "35a86cc0-…", "playing": true, "positionMs": 12000, "version": 7}
+// /app/rooms/{code}/music/track: another song of the queue, from its start. "playing" left out: as the room was
+{"trackId": "9b1d…", "playing": true, "version": 7}
+// /app/rooms/{code}/music/ended: your player reached the end of the song, at its length as your player knows it
+{"trackId": "35a86cc0-…", "positionMs": 243000}
+// /app/rooms/{code}/music/buffering
+{"buffering": true}
+```
+
+- `version` (optional) is the `playbackVersion` the command was made from. If someone else changed the
+  playback since, the command is refused ("Someone else changed the music at the same moment."); the sender's
+  own changes since do not count. Changes to the queue alone do not raise `playbackVersion`.
+- `trackId` is the song the command is about. A play, pause or seek for a song the room has left is refused
+  ("The room moved on to another song."), even from the person who moved it on.
+- Asking for the song the room went to after the request was made changes nothing and is not answered: a
+  double click on "next", or two people pressing it at the same moment, move the room on once.
+- `ended`: send it when your player reaches the end. The first report moves the room on, to the next song
+  (playing, from its start) or, after the last song, to paused at the end. The others change nothing and are not
+  answered. A report from a player more than 3 seconds ahead of the room, by the server's clock, is ignored.
+  A song that cannot report its length (a live stream) never ends by itself.
+- Refusals arrive on `/user/queue/errors` with the destination they are about. Play, pause, seek, song changes
+  and end reports share the playback rate limit (section 5).
+
+**What the web app does.** It drives each song's player with the video rooms' engine (section 4, "What the client
+does"): an `<audio>` element is kept in step by playing up to 10% faster or slower, YouTube's and Spotify's
+players by seeking. It subscribes to `/app/rooms/{code}/music` on every (re)connection, reports buffering after a
+second of waiting, and reports the end of a song from listeners who may control the room.
+
+Known limits: Spotify's embedded player plays 30-second previews to listeners not signed in to Spotify in that
+browser, so in one room some hear a preview and others the whole song; a listener with a preview who may control
+the room moves it on after 30 seconds. Spotify seeks to whole seconds only. In a `HOST_ONLY` room only the host's
+player reports the end of a song: if the host's browser is not playing, the room stays at the end. The server may
+handle two messages of one connection in either order (as in video rooms); the web app sends one play, pause or seek
+at a time, but a pause and a change of song sent within milliseconds of each other can be applied the other way round.
+
 ## 5. Rate limits
 
 Each limit is "at most N times per period". Over REST, one too many is answered with `429`, a `Retry-After`
@@ -271,7 +546,12 @@ message is not acted on and the reason arrives on `/user/queue/errors`; the conn
 | Look up a room code that does not exist (`GET`, `join`, `leave`) | 20 / 10 minutes | client address; once used up, **every** room lookup from that address is refused until the period ends |
 | Upload a video (a chunked upload counts when it starts) | 5 / 10 minutes | user or guest |
 | Chat messages | 10 / 10 seconds | user or guest |
-| Play, pause, seek | 120 / 10 seconds | user or guest |
+| Play, pause, seek (video and music), change of song, end of a song | 120 / 10 seconds | user or guest |
+| Buffering reports (music rooms) | 120 / 10 seconds | user or guest |
+| Add a song to a music room's queue | 30 / minute | user or guest |
+| Look up a song link | 60 / minute | user or guest |
+| Look up a song's lyrics | 30 / minute | user or guest |
+| Remove or move a song in the queue | 120 / minute | user or guest |
 
 They are settings (`app.rate-limit.*`, written like `10/1m`), and `RATE_LIMIT_ENABLED=false` switches them
 all off. Behind a reverse proxy, set `server.forward-headers-strategy=native` so the address counted is the

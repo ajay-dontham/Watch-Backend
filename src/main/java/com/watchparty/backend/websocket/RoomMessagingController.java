@@ -1,6 +1,11 @@
 package com.watchparty.backend.websocket;
 
 import com.watchparty.backend.dto.ChatRequest;
+import com.watchparty.backend.dto.MusicBufferingCommand;
+import com.watchparty.backend.dto.MusicEndedCommand;
+import com.watchparty.backend.dto.MusicEvent;
+import com.watchparty.backend.dto.MusicPlaybackCommand;
+import com.watchparty.backend.dto.MusicTrackCommand;
 import com.watchparty.backend.dto.PlaybackCommand;
 import com.watchparty.backend.dto.SocketError;
 import com.watchparty.backend.dto.TimeSync;
@@ -9,6 +14,7 @@ import com.watchparty.backend.exception.RoomActionRefusedException;
 import com.watchparty.backend.model.ChatMessage;
 import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.service.ChatService;
+import com.watchparty.backend.service.MusicService;
 import com.watchparty.backend.service.PlaybackService;
 import com.watchparty.backend.service.RateLimiter;
 
@@ -36,6 +42,13 @@ import java.util.List;
  * SEND      /app/rooms/{code}/chat       chat message         -> broadcast on /topic/rooms/{code}/chat
  * SUBSCRIBE /app/rooms/{code}/chat       replies once with the recent chat history
  * SEND      /app/rooms/{code}/time       clock sync           -> reply on /user/queue/time
+ *
+ * Music rooms (state broadcast on /topic/rooms/{code}/music, see MusicEvent):
+ * SEND      /app/rooms/{code}/music/playback   play / pause / seek in the current song
+ * SEND      /app/rooms/{code}/music/track      go to another song of the queue
+ * SEND      /app/rooms/{code}/music/ended      this listener's player reached the end of the song
+ * SEND      /app/rooms/{code}/music/buffering  this listener's player is (not) waiting for data
+ * SUBSCRIBE /app/rooms/{code}/music            replies once with MUSIC_STATE_SYNC
  * </pre>
  * Rejected messages (not allowed, not valid, too many too quickly) get a private reply on
  * {@code /user/queue/errors}.
@@ -48,12 +61,14 @@ public class RoomMessagingController {
     private static final Logger log = LoggerFactory.getLogger(RoomMessagingController.class);
 
     private final PlaybackService playbackService;
+    private final MusicService musicService;
     private final ChatService chatService;
     private final RateLimiter rateLimiter;
 
-    public RoomMessagingController(PlaybackService playbackService, ChatService chatService,
-                                   RateLimiter rateLimiter) {
+    public RoomMessagingController(PlaybackService playbackService, MusicService musicService,
+                                   ChatService chatService, RateLimiter rateLimiter) {
         this.playbackService = playbackService;
+        this.musicService = musicService;
         this.chatService = chatService;
         this.rateLimiter = rateLimiter;
     }
@@ -69,6 +84,46 @@ public class RoomMessagingController {
     @SubscribeMapping("/rooms/{code}/playback")
     public PlaybackState currentPlayback(SimpMessageHeaderAccessor headers) {
         return playbackService.currentState(connection(headers).roomCode());
+    }
+
+    @MessageMapping("/rooms/{code}/music/playback")
+    public void musicPlayback(@Valid @Payload MusicPlaybackCommand command, SimpMessageHeaderAccessor headers) {
+        RoomConnection connection = connection(headers);
+        checkMusicRate(connection);
+        musicService.applyPlayback(connection, command);
+    }
+
+    @MessageMapping("/rooms/{code}/music/track")
+    public void musicTrack(@Valid @Payload MusicTrackCommand command, SimpMessageHeaderAccessor headers) {
+        RoomConnection connection = connection(headers);
+        checkMusicRate(connection);
+        musicService.changeTrack(connection, command);
+    }
+
+    @MessageMapping("/rooms/{code}/music/ended")
+    public void musicEnded(@Valid @Payload MusicEndedCommand command, SimpMessageHeaderAccessor headers) {
+        RoomConnection connection = connection(headers);
+        checkMusicRate(connection);
+        musicService.trackEnded(connection, command);
+    }
+
+    @MessageMapping("/rooms/{code}/music/buffering")
+    public void musicBuffering(@Valid @Payload MusicBufferingCommand command, SimpMessageHeaderAccessor headers) {
+        RoomConnection connection = connection(headers);
+        rateLimiter.check(rateLimiter.limits().playback(), "music-buffering", connection.userId(),
+                "Your player is reporting its buffering too often.");
+        musicService.reportBuffering(connection, command.buffering());
+    }
+
+    @SubscribeMapping("/rooms/{code}/music")
+    public MusicEvent currentMusic(SimpMessageHeaderAccessor headers) {
+        return musicService.stateSync(connection(headers).roomCode());
+    }
+
+    // Play, pause, seek and changes of song share one budget, like a video room's controls
+    private void checkMusicRate(RoomConnection connection) {
+        rateLimiter.check(rateLimiter.limits().playback(), "playback", connection.userId(),
+                "You are controlling the music too quickly.");
     }
 
     @MessageMapping("/rooms/{code}/chat")

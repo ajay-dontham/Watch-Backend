@@ -29,6 +29,11 @@ import java.time.Duration;
  *                    cannot tell rooms that exist from ones that do not
  * @param chat       chat messages sent
  * @param playback   play, pause and seek commands (dragging the seek bar sends several a second)
+ * @param addTrack   songs added to a music room's queue
+ * @param resolveTrack song links looked up before being added (each may ask YouTube or Spotify)
+ * @param lyrics     songs' lyrics looked up (each may ask the lyrics provider)
+ * @param editQueue  songs removed from or moved in a music room's queue (moving a song ten places
+ *                   down, one place at a time, is ten)
  */
 @ConfigurationProperties(prefix = "app.rate-limit")
 public record RateLimitProperties(
@@ -44,7 +49,11 @@ public record RateLimitProperties(
         @DefaultValue("600/1m") Limit uploadChunk,
         @DefaultValue("20/10m") Limit unknownRoom,
         @DefaultValue("10/10s") Limit chat,
-        @DefaultValue("120/10s") Limit playback
+        @DefaultValue("120/10s") Limit playback,
+        @DefaultValue("30/1m") Limit addTrack,
+        @DefaultValue("60/1m") Limit resolveTrack,
+        @DefaultValue("30/1m") Limit lyrics,
+        @DefaultValue("120/1m") Limit editQueue
 ) {
 
     /** At most {@code requests} per {@code period}. */
