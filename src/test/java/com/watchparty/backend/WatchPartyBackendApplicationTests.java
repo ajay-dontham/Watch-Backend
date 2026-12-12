@@ -2,6 +2,8 @@ package com.watchparty.backend;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.health.actuate.endpoint.HealthEndpointGroup;
+import org.springframework.boot.health.actuate.endpoint.HealthEndpointGroups;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
@@ -47,6 +49,25 @@ class WatchPartyBackendApplicationTests {
 				.exchange((request, response) -> HttpStatus.valueOf(response.getStatusCode().value()));
 
 		assertThat(status).isEqualTo(HttpStatus.UNAUTHORIZED);
+	}
+
+	@Test
+	void anUptimeMonitorCanAskWhetherTheServerRunsWithoutTouchingTheDatabaseOrRedis() {
+		ResponseEntity<Map<String, Object>> liveness = client().get().uri("/actuator/health/liveness")
+				.exchange((request, response) -> ResponseEntity.status(response.getStatusCode())
+						.body(response.bodyTo(new ParameterizedTypeReference<Map<String, Object>>() {
+						})));
+
+		assertThat(liveness.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(liveness.getBody()).containsExactly(Map.entry("status", "UP"));
+		// What it checks: neither PostgreSQL (a ping would wake a database that suspends) nor Redis
+		HealthEndpointGroup group = context.getBean(HealthEndpointGroups.class).get("liveness");
+		assertThat(group.isMember("db")).isFalse();
+		assertThat(group.isMember("redis")).isFalse();
+		// The rest of the health groups stay private
+		HttpStatus readiness = client().get().uri("/actuator/health/readiness")
+				.exchange((request, response) -> HttpStatus.valueOf(response.getStatusCode().value()));
+		assertThat(readiness).isEqualTo(HttpStatus.UNAUTHORIZED);
 	}
 
 	private RestClient client() {

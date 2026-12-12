@@ -42,6 +42,9 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/").permitAll()
                         // /error must be public, otherwise unexpected errors (500) are reported as 401
                         .requestMatchers("/actuator/health", "/error").permitAll()
+                        // Only "the server is running", without asking the database or Redis: for an
+                        // uptime monitor keeping a free host awake without waking the database too
+                        .requestMatchers(HttpMethod.GET, "/actuator/health/liveness").permitAll()
                         // WebSocket handshake: the JWT is checked in the STOMP CONNECT frame instead
                         // (browsers cannot send headers on the handshake), see StompAuthChannelInterceptor
                         .requestMatchers("/ws", "/ws/**").permitAll()

@@ -5,6 +5,10 @@ Everything a frontend needs: REST for accounts and rooms, one WebSocket per room
 - Base URL (dev): `http://localhost:8080`
 - Opening the base URL itself (`GET /`) needs no sign-in and answers
   `{"service": "Watch Party backend", "status": "running", "health": "/actuator/health"}`.
+- `GET /actuator/health` (no sign-in) answers `UP` or `DOWN`, checking the database and Redis.
+  `GET /actuator/health/liveness` (no sign-in) only says the server is running, asking neither: point an uptime
+  monitor at it to keep a host that sleeps when idle (Render's free plan, after 15 minutes) awake, without waking a
+  database that suspends when idle (Neon) at every ping.
 - All request and response bodies are JSON.
 - Errors are JSON problem details: `{"status": 409, "title": "Conflict", "detail": "Room is full"}`.
 - Doing something too often is answered with `429` and a `Retry-After` header (see section 5).
