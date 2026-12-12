@@ -48,6 +48,22 @@ class LyricsServiceTest {
     }
 
     @Test
+    void aSpotifySongsVersionAfterTheDashIsNotTakenForItsName() {
+        // As Spotify names them; never "Artist - Song"
+        MusicTrack remaster = track(TrackProvider.SPOTIFY, "Bohemian Rhapsody - Remastered 2011", null, null, null);
+        assertThat(LyricsService.queryFor(remaster, Hints.NONE).title()).isEqualTo("Bohemian Rhapsody");
+        assertThat(LyricsService.queryFor(remaster, Hints.NONE).artist()).isNull();
+
+        // A file or video named "Artist - Song" is still read that way (by the provider)
+        MusicTrack file = track(TrackProvider.DIRECT_URL, "Queen - Bohemian Rhapsody", null, null, null);
+        assertThat(LyricsService.queryFor(file, Hints.NONE).title()).isEqualTo("Queen - Bohemian Rhapsody");
+
+        // A search by another name is taken as it is typed
+        assertThat(LyricsService.queryFor(remaster, new Hints(null, "Bohemian Rhapsody - Live", "Queen")).title())
+                .isEqualTo("Bohemian Rhapsody - Live");
+    }
+
+    @Test
     void lengthsLrclibCannotMatchAreLeftOut() {
         MusicTrack song = track(TrackProvider.DIRECT_URL, "Song", null, null, null);
 

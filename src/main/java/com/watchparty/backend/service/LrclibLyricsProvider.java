@@ -20,8 +20,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Lyrics from LRCLIB (https://lrclib.net), a free, crowd-sourced lyrics database with an open API
@@ -40,7 +43,8 @@ import java.util.Optional;
  * song's length is within 2 seconds of the recording's, as LRCLIB itself matches: lyrics timed for
  * another version of a song (a music video with an intro, a live take) would run ahead or behind,
  * so then only their words are used. A song without a known artist is taken only from a match of
- * title and length.
+ * title and length; a song known by its title alone (a Spotify link), only when one artist clearly
+ * has the most songs of that title (see {@link #byTitleAlone}).
  */
 @Component
 public class LrclibLyricsProvider implements LyricsProvider {
@@ -51,6 +55,11 @@ public class LrclibLyricsProvider implements LyricsProvider {
     static final int LENGTH_TOLERANCE_S = 2;
     static final Duration DEFAULT_PAUSE = Duration.ofMinutes(1);
     static final Duration LONGEST_PAUSE = Duration.ofMinutes(10);
+    /** A song known by its title alone: its artist needs at least this many songs of that title. */
+    static final int TITLE_ONLY_MIN_SONGS = 2;
+    // "A, B", "A & B", "A feat. B", "A x B", "A / B", "A; B", "A and B", "A with B"
+    private static final Pattern ARTIST_SEPARATOR = Pattern.compile(
+            "\\s*(?:,|&|;|/|\\s(?:x|and|with|feat\\.?|ft\\.?|featuring)\\s)\\s*", Pattern.CASE_INSENSITIVE);
 
     private final LrclibClient client;
     private final JsonMapper jsonMapper;
@@ -103,12 +112,11 @@ public class LrclibLyricsProvider implements LyricsProvider {
             return Result.of(Status.NOT_FOUND);
         }
         Integer length = query.durationSeconds();
-        if (song.artist() == null && length == null) {
-            // Nothing to tell this song from others of the same name (a Spotify link gives only a
-            // title): no search, whose answer could not be trusted
-            return Result.of(Status.NOT_FOUND);
-        }
         try {
+            if (song.artist() == null && length == null) {
+                // A Spotify link gives only a title
+                return byTitleAlone(song.title());
+            }
             if (song.artist() != null) {
                 Optional<JsonNode> exact = ask(signatureUri(song, query.album(), length));
                 if (exact.isPresent() && exact.get().isObject()) {
@@ -126,6 +134,70 @@ public class LrclibLyricsProvider implements LyricsProvider {
         } catch (Unavailable e) {
             return Result.of(Status.UNAVAILABLE);
         }
+    }
+
+    /**
+     * A song known by its title alone: whose it is, worked out from LRCLIB's songs of exactly that
+     * title. Most popular songs have covers there too, so the artist is taken only when one clearly
+     * has the most of them: at least {@link #TITLE_ONLY_MIN_SONGS}, at least half of all, and at
+     * least twice as many as the next artist ("Never Gonna Give You Up": Rick Astley 11 of 18).
+     * Otherwise nothing ("Perfect": Ed Sheeran's and Fairground Attraction's are different songs):
+     * another song's lyrics would be worse than none. One search, nothing more.
+     */
+    private Result byTitleAlone(String title) {
+        String key = SongName.key(title);
+        List<JsonNode> sameTitle = records(ask(searchUri(title, null))).stream()
+                .filter(record -> SongName.key(text(record, "trackName")).equals(key))
+                .filter(record -> !leadArtist(text(record, "artistName")).isEmpty())
+                .toList();
+        Map<String, List<JsonNode>> byArtist = new LinkedHashMap<>();
+        sameTitle.forEach(record -> byArtist
+                .computeIfAbsent(leadArtist(text(record, "artistName")), artist -> new ArrayList<>())
+                .add(record));
+        List<List<JsonNode>> ranked = byArtist.values().stream()
+                .sorted(Comparator.comparingInt((List<JsonNode> songs) -> songs.size()).reversed())
+                .toList();
+        if (ranked.isEmpty()) {
+            return Result.of(Status.NOT_FOUND);
+        }
+        List<JsonNode> leader = ranked.get(0);
+        int next = ranked.size() > 1 ? ranked.get(1).size() : 0;
+        boolean clear = leader.size() >= TITLE_ONLY_MIN_SONGS
+                && leader.size() * 2 >= sameTitle.size()
+                && leader.size() >= next * 2;
+        if (!clear) {
+            return Result.of(Status.NOT_FOUND);
+        }
+        JsonNode chosen = typical(leader);
+        return resultOf(chosen, null).matchedTo(text(chosen, "artistName"));
+    }
+
+    /**
+     * Of one artist's versions of a song, the usual one: with words (timed ones first), and of the
+     * length most of them have, not a live take or an extended mix.
+     */
+    private static JsonNode typical(List<JsonNode> versions) {
+        List<JsonNode> withWords = versions.stream()
+                .filter(record -> !record.path("instrumental").asBoolean(false))
+                .filter(record -> text(record, "syncedLyrics") != null || text(record, "plainLyrics") != null)
+                .toList();
+        if (withWords.isEmpty()) {
+            return versions.get(0); // an instrumental, or a song nobody wrote down
+        }
+        double[] lengths = withWords.stream().map(record -> record.get("duration"))
+                .filter(duration -> duration != null && duration.isNumber())
+                .mapToDouble(JsonNode::asDouble).sorted().toArray();
+        double middle = lengths.length == 0 ? 0 : lengths[lengths.length / 2];
+        return withWords.stream()
+                .min(Comparator
+                        .comparing((JsonNode record) -> text(record, "syncedLyrics") == null)
+                        .thenComparingDouble(record -> lengths.length == 0 ? 0 : lengthDifference(record, middle)))
+                .orElseThrow();
+    }
+
+    /** The first artist named ("Pritam, Arijit Singh" is Pritam's), as compared by {@link SongName#key}. */
+    static String leadArtist(String artists) {
+        return artists == null ? "" : SongName.key(ARTIST_SEPARATOR.split(artists.strip(), 2)[0]);
     }
 
     /** The song to take from a search: same title, same artist (when known), the closest length. */
@@ -155,7 +227,7 @@ public class LrclibLyricsProvider implements LyricsProvider {
         return new Result(Status.FOUND, synced, plain, sameRecording);
     }
 
-    private static double lengthDifference(JsonNode record, int length) {
+    private static double lengthDifference(JsonNode record, double length) {
         JsonNode duration = record.get("duration");
         return duration != null && duration.isNumber() ? Math.abs(duration.asDouble() - length) : Double.MAX_VALUE;
     }

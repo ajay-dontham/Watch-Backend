@@ -278,6 +278,7 @@ Anyone in the room may ask. Optional query parameters:
 { "status": "SYNCED", "lines": [{ "timeMs": 18830, "text": "We're no strangers to love" }], "source": "LRCLIB" }
 { "status": "PLAIN", "plain": "We're no strangers to love\nYou know the rules…", "source": "LRCLIB" }
 { "status": "INSTRUMENTAL", "source": "LRCLIB" }
+{ "status": "SYNCED", "lines": [ … ], "source": "LRCLIB", "matchedArtist": "Rick Astley" }
 { "status": "NOT_FOUND" }
 { "status": "UNAVAILABLE" }
 ```
@@ -296,8 +297,15 @@ Anyone in the room may ask. Optional query parameters:
   "Never Gonna Give You Up"; a channel's "VEVO" is dropped; a file named "Artist - Song" gives both).
 - Timed lyrics are only given as `SYNCED` when they belong to this recording: when the song's length is unknown, or
   within 2 seconds of the one LRCLIB knows. Otherwise (a music video with an intro, another version) only the words
-  are given, as `PLAIN`. A song without a known artist is only taken from a match of title and length; with neither
-  an artist nor a length, LRCLIB is not asked.
+  are given, as `PLAIN`. A song without a known artist is only taken from a match of title and length.
+- **A song known by its title alone** (a Spotify link: Spotify gives no artist and no length) is matched by its title:
+  one search, and of LRCLIB's songs of exactly that title, an artist is taken only when it clearly has the most of them
+  (at least 2, at least half, and at least twice the next artist's), since popular songs have covers there too. The
+  answer then carries `matchedArtist`, for the listener to see whose song it is (and search by another name if it is
+  not that one). Otherwise `NOT_FOUND` ("Perfect": Ed Sheeran's and Fairground Attraction's are different songs).
+  Spotify names versions after a dash ("Bohemian Rhapsody - Remastered 2011"), so for its songs the part after
+  " - " is left out of the title. Measured on 13 December 2026 with real Spotify links: 5 of 6 popular songs matched
+  to the right artist, the sixth ("Perfect") left without lyrics.
 - A song's answer is kept with its room (`room:{CODE}:lyrics`, one field per song, expiring like the room's keys):
   LRCLIB is asked once per song in a room, whatever length or how often its listeners ask, and what Redis holds
   stays bounded by the rooms that exist. `UNAVAILABLE` is not kept. A search by another name is the listener's own

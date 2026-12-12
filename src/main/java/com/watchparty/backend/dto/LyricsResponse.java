@@ -14,14 +14,20 @@ import java.util.List;
  *   <li>{@code UNAVAILABLE}: the lyrics provider could not be asked just now; try again later</li>
  * </ul>
  *
- * @param source who provided the lyrics, to credit them (absent when there are none)
+ * @param source        who provided the lyrics, to credit them (absent when there are none)
+ * @param matchedArtist present when the song gave only its title (a Spotify link) and the lyrics
+ *                      are those of this artist's song of that title: a match by title, to say so
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public record LyricsResponse(Status status, List<Line> lines, String plain, String source) {
+public record LyricsResponse(Status status, List<Line> lines, String plain, String source, String matchedArtist) {
 
     public enum Status { SYNCED, PLAIN, INSTRUMENTAL, NOT_FOUND, UNAVAILABLE }
 
     public record Line(long timeMs, String text) {
+    }
+
+    public LyricsResponse(Status status, List<Line> lines, String plain, String source) {
+        this(status, lines, plain, source, null);
     }
 
     public static LyricsResponse of(Status status) {

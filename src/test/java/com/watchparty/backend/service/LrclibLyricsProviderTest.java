@@ -151,10 +151,104 @@ class LrclibLyricsProviderTest {
         assertThat(lrclib.asked).extracting(URI::getPath).containsExactly("/api/search");
         // Another length: somebody else's "Holiday"
         assertThat(provider.find(new Query("Holiday", null, null, 61)).status()).isEqualTo(Status.NOT_FOUND);
-        // No length either: not even asked, since no answer could be trusted
+        // No length either: one song of that title is not enough to say whose this one is
         int asked = lrclib.asked.size();
         assertThat(provider.find(new Query("Holiday", null, null, null)).status()).isEqualTo(Status.NOT_FOUND);
-        assertThat(lrclib.asked).hasSize(asked);
+        assertThat(lrclib.asked).hasSize(asked + 1);
+    }
+
+    private static String songs(String... records) {
+        return "[" + String.join(",", records) + "]";
+    }
+
+    private static String version(String title, String artist, double duration) {
+        return record(title, artist, duration, SYNCED, PLAIN, false);
+    }
+
+    @Test
+    void aTitleAloneTakesTheArtistWhoClearlyHasTheMostSongsOfThatTitle() {
+        // As LRCLIB answered on 13 December 2026: the original, and covers
+        String search = songs(
+                version("Never Gonna Give You Up", "Rick Astley", 213),
+                version("Never Gonna Give You Up", "Rick Astley", 214),
+                version("Never Gonna Give You Up (Live)", "Rick Astley", 260),
+                version("Never Gonna Give You Up", "Rick Astley", 212.5),
+                version("Never Gonna Give You Up", "Halocene", 200),
+                version("Never Gonna Give You Up", "Ely Bruna", 180),
+                version("Never Gonna Give You Up", "", 213),
+                version("Never Gonna Give Up", "Somebody Else", 200));
+        lrclib.answers = uri -> uri.getPath().endsWith("/search") ? ok(search) : status(404);
+
+        Result result = provider.find(new Query("Never Gonna Give You Up", null, null, null));
+
+        assertThat(result.status()).isEqualTo(Status.FOUND);
+        assertThat(result.matchedArtist()).isEqualTo("Rick Astley");
+        assertThat(result.syncedLrc()).isEqualTo(SYNCED);
+        // One search by title, nothing else
+        assertThat(lrclib.asked).extracting(URI::getPath).containsExactly("/api/search");
+        assertThat(lrclib.asked.get(0).getRawQuery()).isEqualTo("track_name=Never+Gonna+Give+You+Up");
+    }
+
+    @Test
+    void aTitleAloneThatSeveralArtistsShareFindsNothing() {
+        // Two different songs called "Perfect", as many of each
+        lrclib.answers = uri -> ok(songs(
+                version("Perfect", "Ed Sheeran", 263), version("Perfect", "Ed Sheeran", 263),
+                version("Perfect", "Fairground Attraction", 220), version("Perfect", "Fairground Attraction", 221)));
+        assertThat(provider.find(new Query("Perfect", null, null, null)).status()).isEqualTo(Status.NOT_FOUND);
+
+        // The most, but not half of them
+        lrclib.answers = uri -> ok(songs(
+                version("Believer", "Imagine Dragons", 204), version("Believer", "Imagine Dragons", 204),
+                version("Believer", "Imagine Dragons", 205), version("Believer", "Major Lazer", 200),
+                version("Believer", "Yerin", 190), version("Believer", "Asa", 180), version("Believer", "B", 170)));
+        assertThat(provider.find(new Query("Believer", null, null, null)).status()).isEqualTo(Status.NOT_FOUND);
+
+        // Half, but not twice the next one
+        lrclib.answers = uri -> ok(songs(
+                version("Stay", "Rihanna", 240), version("Stay", "Rihanna", 241), version("Stay", "Rihanna", 240),
+                version("Stay", "The Kid LAROI", 141), version("Stay", "The Kid LAROI", 141), version("Stay", "Zedd", 210)));
+        assertThat(provider.find(new Query("Stay", null, null, null)).status()).isEqualTo(Status.NOT_FOUND);
+
+        // Nothing of that title at all
+        lrclib.answers = uri -> ok(songs(version("Hello World", "Someone", 200)));
+        assertThat(provider.find(new Query("Hello", null, null, null)).status()).isEqualTo(Status.NOT_FOUND);
+    }
+
+    @Test
+    void aTitleAloneCountsAnArtistWithGuestsAsTheArtist() {
+        lrclib.answers = uri -> ok(songs(
+                version("Kesariya", "Pritam", 268), version("Kesariya", "Pritam, Arijit Singh", 268),
+                version("Kesariya", "Pritam & Arijit Singh", 268), version("Kesariya", "Vibie", 120)));
+
+        Result result = provider.find(new Query("Kesariya", null, null, null));
+
+        assertThat(result.status()).isEqualTo(Status.FOUND);
+        assertThat(LrclibLyricsProvider.leadArtist(result.matchedArtist())).isEqualTo("pritam");
+    }
+
+    @Test
+    void aTitleAloneTakesTheArtistsUsualVersionWithTimedWordsFirst() {
+        lrclib.answers = uri -> ok(songs(
+                record("Song", "Artist", 600, "[00:01.00]Extended mix", null, false),
+                record("Song", "Artist", 200, null, "Usual words", false),
+                record("Song", "Artist", 201, "[00:01.00]Usual timed", null, false),
+                record("Song", "Artist", 199, "[00:01.00]Also usual", null, false),
+                record("Song", "Artist", 350, "[00:01.00]Live", null, false)));
+
+        Result result = provider.find(new Query("Song", null, null, null));
+
+        // Timed words, and the length most versions have (200 s), not the extended mix
+        assertThat(result.syncedLrc()).isIn("[00:01.00]Usual timed", "[00:01.00]Also usual");
+        assertThat(result.timedForThisRecording()).isTrue();
+    }
+
+    @Test
+    void aTitleAloneThatLrclibCannotAnswerIsUnavailable() {
+        lrclib.answers = uri -> status(503);
+
+        assertThat(provider.find(new Query("Never Gonna Give You Up", null, null, null)).status())
+                .isEqualTo(Status.UNAVAILABLE);
     }
 
     @Test

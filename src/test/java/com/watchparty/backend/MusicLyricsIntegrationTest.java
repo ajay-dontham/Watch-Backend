@@ -178,6 +178,28 @@ class MusicLyricsIntegrationTest extends AbstractRoomIntegrationTest {
     }
 
     @Test
+    void aSongKnownByItsTitleAloneGetsTheLyricsOfTheArtistWhoClearlyHasItAndSaysSo() {
+        Guest host = guest("Host");
+        String code = musicRoom(host);
+        // Named by its title only, and no length sent: as a Spotify link is
+        String song = addSong(host, code, "https://cdn.example.com/music/Never%20Gonna%20Give%20You%20Up.mp3");
+        String original = found(213).get().body();
+        String cover = original.replace("Rick Astley", "Halocene");
+        lrclib.answers = uri -> uri.getPath().endsWith("/search")
+                ? Optional.of(new LrclibClient.Answer(200, "[" + original + "," + original + "," + cover + "]", null))
+                : Optional.of(new LrclibClient.Answer(404, null, null));
+
+        Map<String, Object> lyrics = lyrics(host, code, song, "");
+
+        assertThat(lyrics).containsEntry("status", "SYNCED").containsEntry("matchedArtist", "Rick Astley");
+        assertThat(lrclib.asked).hasSize(1);
+        assertThat(lrclib.asked.get(0).getRawQuery()).isEqualTo("track_name=Never+Gonna+Give+You+Up");
+        // Kept with the room like any song's lyrics, the artist with them
+        assertThat(lyrics(host, code, song, "")).containsEntry("matchedArtist", "Rick Astley");
+        assertThat(lrclib.asked).hasSize(1);
+    }
+
+    @Test
     void noLyricsIsRememberedAndAnUnreachableProviderIsNot() {
         Guest host = guest("Host");
         String code = musicRoom(host);

@@ -160,10 +160,26 @@ public class LyricsService {
                 ? Math.toIntExact(Math.round(lengthMs / 1000.0))
                 : null;
         return new Query(
-                title != null ? title : track.title(),
+                title != null ? title : songTitle(track),
                 searching ? artist : track.artist(),
                 searching ? null : track.album(),
                 seconds);
+    }
+
+    /**
+     * The title to look a song up by. Spotify names versions after a dash ("Bohemian Rhapsody -
+     * Remastered 2011", "… - Live", "… - Radio Edit"), never an artist before one, so for its songs
+     * the part after " - " goes; elsewhere "Artist - Song" is how files and videos are named.
+     */
+    private static String songTitle(MusicTrack track) {
+        String title = track.title();
+        if (title != null && track.source() != null && track.source().provider() == TrackProvider.SPOTIFY) {
+            int dash = title.indexOf(" - ");
+            if (dash > 0) {
+                return title.substring(0, dash).strip();
+            }
+        }
+        return title;
     }
 
     /**
@@ -207,14 +223,16 @@ public class LyricsService {
      * plain lyrics, or from the timed ones without their times): never shown as if timed.
      */
     LyricsResponse responseOf(Result result) {
+        String artist = TrackMetadataService.clean(result.matchedArtist());
         return switch (result.status()) {
-            case INSTRUMENTAL -> new LyricsResponse(LyricsResponse.Status.INSTRUMENTAL, null, null, provider.name());
+            case INSTRUMENTAL ->
+                    new LyricsResponse(LyricsResponse.Status.INSTRUMENTAL, null, null, provider.name(), artist);
             case NOT_FOUND -> LyricsResponse.of(LyricsResponse.Status.NOT_FOUND);
             case UNAVAILABLE -> LyricsResponse.of(LyricsResponse.Status.UNAVAILABLE);
             case FOUND -> {
                 List<Line> lines = withinLimit(LrcParser.parse(result.syncedLrc()));
                 if (result.timedForThisRecording() && !lines.isEmpty()) {
-                    yield new LyricsResponse(LyricsResponse.Status.SYNCED, lines, null, provider.name());
+                    yield new LyricsResponse(LyricsResponse.Status.SYNCED, lines, null, provider.name(), artist);
                 }
                 String plain = plain(result.plain());
                 if (plain == null && !lines.isEmpty()) {
@@ -223,7 +241,7 @@ public class LyricsService {
                 }
                 yield plain == null
                         ? LyricsResponse.of(LyricsResponse.Status.NOT_FOUND)
-                        : new LyricsResponse(LyricsResponse.Status.PLAIN, null, plain, provider.name());
+                        : new LyricsResponse(LyricsResponse.Status.PLAIN, null, plain, provider.name(), artist);
             }
         };
     }
