@@ -17,7 +17,8 @@ Everything a frontend needs: REST for accounts and rooms, one WebSocket per room
 
 ## 1. Authentication
 
-Every call except the five below needs `Authorization: Bearer <accessToken>`.
+Every call except the five below, and those marked **no token needed** in section 2, needs
+`Authorization: Bearer <accessToken>`.
 
 | Call | Body | Returns |
 |---|---|---|
@@ -48,6 +49,7 @@ A registered user's session lasts 30 days and a guest's 12 hours; every refresh 
 | `POST /api/rooms` | `{name, playbackControl?, type?, queueControl?}` | `201` Room |
 | `POST /api/rooms/{code}/join?type=VIDEO\|MUSIC` (`type` optional) | none | Room. `404` unknown code, `409` room full, `409` with `code: "ROOM_TYPE_MISMATCH"` when `type` is given and the room is the other type (nothing changes). Joining a room you are already in changes nothing |
 | `GET /api/rooms/{code}` | none | Room (members only, otherwise `403`). `404` unknown code |
+| `GET /api/rooms/{code}/preview` | none, **no token needed** | RoomPreview: which room the code opens, before joining (below). `400` not a room code, `404` unknown code or closed room, `429` too many (section 5) |
 | `POST /api/rooms/{code}/leave` | none | `204`. If the host leaves, the room closes for everyone |
 | `PUT /api/rooms/{code}/video` | `{url, title?}` | PlaybackState. `400` unusable link, `403` not allowed, `409` a music room |
 | `POST /api/rooms/{code}/video/upload` | multipart form: `file`, optional `title` | PlaybackState. `400` not a supported video, `403` not allowed, `413` too large |
@@ -78,6 +80,31 @@ videos, `/music/{code}` for music in the web app) sends `?type=`. If the room is
 ```
 
 and the caller is **not** added to the room, so they can be sent to the right address, which joins it.
+
+**Before joining.** The sign-in and join pages show which room a code opens ("You're joining Sunday chill · Neon
+Tide is playing · 3 listening") with `GET /api/rooms/{code}/preview`, which needs no token. RoomPreview:
+
+```json
+{ "code": "7A4GLQ", "name": "Sunday chill", "type": "MUSIC", "hostName": "Asha", "participantCount": 3, "maxParticipants": 4,
+  "nowPlaying": { "title": "Neon Tide", "artist": "Synthwave Kid", "artworkUrl": "https://i.ytimg.com/vi/…/hqdefault.jpg", "provider": "YOUTUBE" } }
+{ "code": "K3MZ8P", "name": "Friday Movie Night", "type": "VIDEO", "hostName": "Ravi", "participantCount": 1, "maxParticipants": 4,
+  "nowPlaying": { "title": "Big Buck Bunny" } }
+{ "code": "QW2ERT", "name": "Late night", "type": "VIDEO", "hostName": "Mei", "participantCount": 2, "maxParticipants": 4,
+  "nowPlaying": null }
+```
+
+- `nowPlaying`: in a music room its current song, playing or paused (`artist` and `artworkUrl` when known; `provider`
+  as in section 2b); in a video room its video's `title`, when whoever chose the video gave one (an uploaded video has
+  its file's name). `null` when there is nothing to show.
+- `participantCount`: everyone in the room, the host included, connected or not (until they leave or are removed for
+  staying away).
+- It says what anyone about to join may see, nothing more: no one but the host is named, and there are no ids, no
+  links and no addresses of uploaded files. The room's details still need joining (`GET /api/rooms/{code}`).
+- `400` for what cannot be a room code (6 letters and digits, not case-sensitive). `404` "Room not found", as when
+  joining, for a code that does not exist, a closed room, or a room whose host's time to come back is over (it closes
+  within a second). A room waiting for its host to connect or reconnect is shown: it can still be joined.
+- Limited per client address (30 a minute), and a code that does not exist counts against the limit on trying codes,
+  shared with `GET`, `join` and `leave` (section 5): previews find rooms no faster than joining does.
 
 **Uploads.** Anyone who may control playback (guests included) can upload an MP4, M4V, MOV, WebM, MKV or OGV
 file of up to 2 GB. It is stored and served exactly as uploaded, so quality is untouched. A room keeps one
@@ -151,7 +178,7 @@ connecting". The host is never removed this way: their room closes instead.
 
 | Call | Body | Returns |
 |---|---|---|
-| `POST /api/rooms/{code}/music/resolve` | `{url}` | TrackPreview: what the link is, without adding it. `400` a link this app does not recognise |
+| `POST /api/rooms/{code}/music/resolve` | `{url}` | TrackPreview: what the link is, without adding it (for a Spotify song, also the same song on YouTube). `400` a link this app does not recognise |
 | `POST /api/rooms/{code}/music/queue` | `{url}` | MusicState after adding the song at the end. `400` not playable (with the reason), `403` not in the room or not allowed, `409` a video room, the queue is full, or the same song from the same person a moment ago |
 | `DELETE /api/rooms/{code}/music/queue/{trackId}` | – | MusicState without the song. `403` not allowed (see below), `404` not in the queue (any more) |
 | `PUT /api/rooms/{code}/music/queue/{trackId}/position` | `{after}` | MusicState with the song right after song `after`, or at the top (`after` null or left out). `400` after itself, `403` not the host, `404` the song is not in the queue, `409` the song `after` is not in it (any more) |
@@ -188,7 +215,8 @@ connecting". The host is never removed this way: their room closes instead.
 
 The server never fetches, proxies or converts music. Its only outbound calls are to the providers' official,
 keyless metadata endpoints (`https://www.youtube.com/oembed`, `https://open.spotify.com/oembed`), built by the
-server on those fixed hosts, with a 4 s timeout, no redirects and a 64 kB answer limit. Answers are cached for
+server on those fixed hosts, with a 4 s timeout, no redirects and a 64 kB answer limit (and, with a YouTube key, to
+YouTube's Data API for Spotify songs: below). Answers are cached for
 24 hours (a song that does not exist: 1 hour). YouTube gives the title, the channel (used as the artist, without a
 "- Topic" suffix) and a thumbnail, and says whether a video exists or may be embedded; Spotify gives the title
 and cover only. Artwork is kept only from the providers' image hosts over https. A provider that cannot be reached
@@ -208,6 +236,42 @@ TrackPreview:
 { "provider": "JIOSAAVN", "url": "https://www.jiosaavn.com/song/…", "playable": false,
   "reason": "JioSaavn songs can't be played here: JioSaavn does not let other sites play its music." }
 ```
+
+**The same song on YouTube.** A Spotify song plays in full only for listeners signed in to Spotify Premium in that browser (a free account is not verified);
+on YouTube everyone hears all of it. So when the server has a YouTube Data API key (`YOUTUBE_API_KEY`, free from
+Google Cloud, never written in a file), the preview of a Spotify link also offers up to 3 YouTube videos of the same
+song, in `youtubeMatches`. The person picks one and the client adds its `url` with `POST .../music/queue`, like any
+YouTube link (or adds the Spotify link as it is). There is no other endpoint for it.
+
+```json
+{ "provider": "SPOTIFY", "url": "https://open.spotify.com/track/4u7EnebtmKWzUH433cf5Qv", "playable": true,
+  "title": "Bohemian Rhapsody - Remastered 2011", "artworkUrl": "https://image-cdn-ak.spotifycdn.com/image/ab67…",
+  "youtubeMatches": [
+    { "videoId": "fJ9rUzIMcZQ", "url": "https://www.youtube.com/watch?v=fJ9rUzIMcZQ",
+      "title": "Queen – Bohemian Rhapsody (Official Video Remastered)", "channel": "Queen Official",
+      "durationMs": 359000, "thumbnailUrl": "https://i.ytimg.com/vi/fJ9rUzIMcZQ/mqdefault.jpg" }
+  ] }
+```
+
+- `youtubeMatches` is absent when none were found, when the server has no key or has used up the day's searches, when
+  YouTube could not be asked, and for every other kind of link. Also for a Spotify song Spotify could not be asked
+  about: its stand-in title "Spotify song" is no song to search for. `channel` is absent when YouTube gives none; an
+  automatic "Artist - Topic" channel is shown as "Artist".
+- How they are found: one search (`search.list`: music videos that may be embedded, 5 results) for the song's title
+  without the version Spotify puts after " - " ("Bohemian Rhapsody - Remastered 2011" is searched as "Bohemian
+  Rhapsody"), then one request (`videos.list`) for their length and whether they may be played on other sites. Kept:
+  videos that may, from 1 to 20 minutes long (not a clip, not an hour-long loop), not live, in YouTube's order, at most 3.
+  Titles and channels are unescaped (YouTube sends `&amp;`, `&#39;`) and cleaned like the details above; `url` and
+  `thumbnailUrl` are built from the video id, never taken from YouTube's answer. Only the song's title is sent.
+- **Daily budget.** YouTube gives a project 10,000 quota units a day, counted from midnight Pacific Time; a search
+  costs 100 and a request for details 1, so about 100 searches a day for the whole server. Each Spotify song is searched
+  once: its matches are kept in Redis for 7 days (`app.music.youtube-match-ttl`, key `music:youtube:{spotifyTrackId}`),
+  "nothing found" for 6 hours, and a search that failed is not kept (the next preview tries again). The server makes at
+  most 90 searches a day (`app.music.youtube-searches-per-day`, counted in Redis per Pacific day). Once they are made,
+  or after YouTube answers `403` (quota used up, or the key refused; logged once, without the key), Spotify links are
+  previewed without new matches until midnight Pacific Time; songs found before are still offered.
+- The key goes only to YouTube, in the address of each request, which is never logged nor shown to anyone. No key
+  (the default): Spotify links are previewed as they always were.
 
 MusicState (in a music room's details as `music`, in every music message, and in the answer to adding):
 
@@ -553,9 +617,10 @@ message is not acted on and the reason arrives on `/user/queue/errors`; the conn
 | Refresh the session | 120 / minute | client address |
 | Create a room | 10 / minute | user or guest |
 | Join a room | 30 / minute | user or guest |
+| Preview a room by its code, before joining (no token needed) | 30 / minute | client address |
 | Choose a video by link | 20 / minute | user or guest |
 | Send an upload chunk | 600 / minute | user or guest |
-| Look up a room code that does not exist (`GET`, `join`, `leave`) | 20 / 10 minutes | client address; once used up, **every** room lookup from that address is refused until the period ends |
+| Look up a room code that does not exist (`GET`, `join`, `leave`, `preview`) | 20 / 10 minutes | client address; once used up, **every** room lookup from that address is refused until the period ends |
 | Upload a video (a chunked upload counts when it starts) | 5 / 10 minutes | user or guest |
 | Chat messages | 10 / 10 seconds | user or guest |
 | Play, pause, seek (video and music), change of song, end of a song | 120 / 10 seconds | user or guest |

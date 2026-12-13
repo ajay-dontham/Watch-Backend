@@ -47,6 +47,7 @@ import java.util.UUID;
  * A music room's queue. Changes are also broadcast to the room on {@code /topic/rooms/{code}/music}.
  * <pre>
  * POST   /api/rooms/{code}/music/resolve   {url}  what a link is: the song, and whether it can be played here
+ *                                                (a Spotify song: also the same song on YouTube, with a key)
  * POST   /api/rooms/{code}/music/queue     {url}  adds the song to the end of the queue
  * DELETE /api/rooms/{code}/music/queue/{trackId}            removes a song from the queue
  * PUT    /api/rooms/{code}/music/queue/{trackId}/position   {after}  moves a song (after another, or to the top)

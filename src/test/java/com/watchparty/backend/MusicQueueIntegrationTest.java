@@ -1,6 +1,7 @@
 package com.watchparty.backend;
 
 import com.watchparty.backend.service.OEmbedClient;
+import com.watchparty.backend.service.YouTubeClient;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -77,6 +78,17 @@ class MusicQueueIntegrationTest extends AbstractRoomIntegrationTest {
         }
     }
 
+    /** YouTube's Data API, which this server has no key for here (see the tests' settings): never asked. */
+    static class UnusedYouTube implements YouTubeClient {
+        final List<URI> asked = new CopyOnWriteArrayList<>();
+
+        @Override
+        public Optional<Answer> get(URI uri) {
+            asked.add(uri);
+            return Optional.empty();
+        }
+    }
+
     @TestConfiguration
     static class FakeProviders {
         @Bean
@@ -84,10 +96,19 @@ class MusicQueueIntegrationTest extends AbstractRoomIntegrationTest {
         FakeOEmbed fakeOEmbed() {
             return new FakeOEmbed();
         }
+
+        @Bean
+        @Primary
+        UnusedYouTube unusedYouTube() {
+            return new UnusedYouTube();
+        }
     }
 
     @Autowired
     private FakeOEmbed oEmbed;
+
+    @Autowired
+    private UnusedYouTube youTube;
 
     @Autowired
     private StringRedisTemplate redis;
@@ -171,7 +192,10 @@ class MusicQueueIntegrationTest extends AbstractRoomIntegrationTest {
         Map<String, Object> preview = post("/api/rooms/" + code + "/music/resolve", host.token(), Map.of("url", SPOTIFY));
         assertThat(preview).containsEntry("provider", "SPOTIFY").containsEntry("playable", true)
                 .containsEntry("title", "Never Gonna Give You Up")
-                .containsEntry("url", "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT");
+                .containsEntry("url", "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+                // Without a YouTube key the Spotify song is offered as it is, and YouTube is not asked
+                .doesNotContainKey("youtubeMatches");
+        assertThat(youTube.asked).isEmpty();
 
         Map<String, Object> jioSaavn = post("/api/rooms/" + code + "/music/resolve", host.token(),
                 Map.of("url", "https://www.jiosaavn.com/song/tum-hi-ho/EToxUyFpcwQ"));

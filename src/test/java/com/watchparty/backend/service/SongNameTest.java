@@ -28,6 +28,26 @@ class SongNameTest {
         assertThat(SongName.of(title, artist)).isEqualTo(new SongName(expectedTitle, expectedArtist));
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = ';', value = {
+            // As Spotify names versions: after a dash, never an artist before one
+            "Bohemian Rhapsody - Remastered 2011; Bohemian Rhapsody",
+            "Hey Jude - Remastered 2015; Hey Jude",
+            "Hotel California - 2013 Remaster - Live; Hotel California",
+            "Blinding Lights; Blinding Lights",
+            // A hyphen inside a word, or a dash with nothing before it, is no version
+            "Ob-La-Di, Ob-La-Da; Ob-La-Di, Ob-La-Da",
+            "- Live; - Live",
+    })
+    void aSpotifySongsTitleLosesTheVersionAfterTheDash(String title, String expected) {
+        assertThat(SongName.withoutSpotifyVersion(title)).isEqualTo(expected);
+    }
+
+    @Test
+    void aSpotifySongWithoutATitleHasNone() {
+        assertThat(SongName.withoutSpotifyVersion(null)).isNull();
+    }
+
     @Test
     void namesAreComparedWithoutCaseAccentsPunctuationOrGuests() {
         assertThat(SongName.key("Señorita (feat. Somebody)")).isEqualTo(SongName.key("senorita"));

@@ -317,6 +317,12 @@ public class RoomRepository {
                 .toList();
     }
 
+    /** How many people are in the room, the host included, without reading who they are. */
+    public int countParticipants(String code) {
+        Long count = redis.opsForHash().size(RoomKeys.participants(code));
+        return count == null ? 0 : count.intValue();
+    }
+
     public boolean isParticipant(String code, UUID participantId) {
         return Boolean.TRUE.equals(redis.opsForHash().hasKey(RoomKeys.participants(code), participantId.toString()));
     }

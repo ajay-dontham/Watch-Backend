@@ -167,19 +167,13 @@ public class LyricsService {
     }
 
     /**
-     * The title to look a song up by. Spotify names versions after a dash ("Bohemian Rhapsody -
-     * Remastered 2011", "… - Live", "… - Radio Edit"), never an artist before one, so for its songs
-     * the part after " - " goes; elsewhere "Artist - Song" is how files and videos are named.
+     * The title to look a song up by: a Spotify song's without the version Spotify names after a dash
+     * (see {@link SongName#withoutSpotifyVersion}); any other song's as it is, since "Artist - Song"
+     * is how files and videos are named and {@link SongName#of} reads that.
      */
     private static String songTitle(MusicTrack track) {
-        String title = track.title();
-        if (title != null && track.source() != null && track.source().provider() == TrackProvider.SPOTIFY) {
-            int dash = title.indexOf(" - ");
-            if (dash > 0) {
-                return title.substring(0, dash).strip();
-            }
-        }
-        return title;
+        boolean spotify = track.source() != null && track.source().provider() == TrackProvider.SPOTIFY;
+        return spotify ? SongName.withoutSpotifyVersion(track.title()) : track.title();
     }
 
     /**

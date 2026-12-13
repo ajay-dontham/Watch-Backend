@@ -132,8 +132,8 @@ public class TrackMetadataService {
         return new Details(title, null, null);
     }
 
-    // YouTube's automatic artist channels are called "Artist - Topic"
-    private static String artistFrom(String authorName) {
+    /** A YouTube channel's name as an artist: its automatic artist channels are called "Artist - Topic". */
+    static String artistFrom(String authorName) {
         String artist = clean(authorName);
         return artist == null ? null : clean(artist.replaceFirst("\\s+-\\s+Topic$", ""));
     }

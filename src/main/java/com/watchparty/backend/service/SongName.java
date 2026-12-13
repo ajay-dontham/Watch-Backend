@@ -49,6 +49,21 @@ record SongName(String title, String artist) {
     }
 
     /**
+     * A Spotify song's title without the version Spotify names after a dash: "Bohemian Rhapsody -
+     * Remastered 2011", "… - Live" and "… - Radio Edit" are all "Bohemian Rhapsody". Spotify never
+     * puts an artist before a dash, so for its songs the part after " - " is never the song; elsewhere
+     * "Artist - Song" is how files and videos are named (see {@link #of}). Used wherever a Spotify
+     * song is looked up by its title: its lyrics, and the same song on YouTube.
+     */
+    static String withoutSpotifyVersion(String title) {
+        if (title == null) {
+            return null;
+        }
+        int dash = title.indexOf(" - ");
+        return dash > 0 ? title.substring(0, dash).strip() : title;
+    }
+
+    /**
      * For comparing names: lower case, without accents, punctuation, spaces or featured artists,
      * so "Señorita (feat. X)" and "senorita" match, as do "RickAstley" and "Rick Astley".
      */

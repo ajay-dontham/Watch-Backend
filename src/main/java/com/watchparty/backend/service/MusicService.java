@@ -7,6 +7,7 @@ import com.watchparty.backend.dto.MusicEvent;
 import com.watchparty.backend.dto.MusicPlaybackCommand;
 import com.watchparty.backend.dto.MusicTrackCommand;
 import com.watchparty.backend.dto.TrackPreview;
+import com.watchparty.backend.dto.YouTubeMatch;
 import com.watchparty.backend.exception.RoomActionRefusedException;
 import com.watchparty.backend.exception.RoomNotFoundException;
 import com.watchparty.backend.model.MusicState;
@@ -14,6 +15,7 @@ import com.watchparty.backend.model.MusicTrack;
 import com.watchparty.backend.model.Room;
 import com.watchparty.backend.model.RoomCode;
 import com.watchparty.backend.model.RoomType;
+import com.watchparty.backend.model.TrackProvider;
 import com.watchparty.backend.model.TrackSource;
 import com.watchparty.backend.repository.MusicRepository;
 import com.watchparty.backend.repository.MusicRepository.Stored;
@@ -22,6 +24,7 @@ import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.security.UserPrincipal;
 import com.watchparty.backend.service.MusicLinkResolver.MusicLink;
 import com.watchparty.backend.service.TrackMetadataService.Lookup;
+import com.watchparty.backend.service.TrackMetadataService.Status;
 import com.watchparty.backend.websocket.RoomConnection;
 import com.watchparty.backend.websocket.RoomEventPublisher;
 
@@ -55,7 +58,8 @@ import java.util.function.Function;
  * <p>
  * The server never fetches music: it stores the reference, and each listener's browser plays it
  * from its source, through the provider's own player where there is one. The only network calls
- * are to the providers' official metadata endpoints (see {@link TrackMetadataService}).
+ * are to the providers' official metadata endpoints (see {@link TrackMetadataService}) and, with a
+ * YouTube key, to YouTube's search for a Spotify song (see {@link YouTubeMatchService}).
  */
 @Service
 public class MusicService {
@@ -87,17 +91,19 @@ public class MusicService {
     private final RoomRepository roomRepository;
     private final MusicRepository musicRepository;
     private final TrackMetadataService metadata;
+    private final YouTubeMatchService youTube;
     private final RoomEventPublisher events;
     private final RoomProperties roomProperties;
     private final MusicProperties properties;
     private final ApplicationEventPublisher songEvents;
 
     public MusicService(RoomRepository roomRepository, MusicRepository musicRepository, TrackMetadataService metadata,
-                        RoomEventPublisher events, RoomProperties roomProperties, MusicProperties properties,
-                        ApplicationEventPublisher songEvents) {
+                        YouTubeMatchService youTube, RoomEventPublisher events, RoomProperties roomProperties,
+                        MusicProperties properties, ApplicationEventPublisher songEvents) {
         this.roomRepository = roomRepository;
         this.musicRepository = musicRepository;
         this.metadata = metadata;
+        this.youTube = youTube;
         this.events = events;
         this.roomProperties = roomProperties;
         this.properties = properties;
@@ -272,18 +278,34 @@ public class MusicService {
 
     /**
      * What a pasted link is, without adding it: the song's details from its provider, and whether
-     * it can be played here. Links this app does not recognise at all are a 400.
+     * it can be played here. Links this app does not recognise at all are a 400. A Spotify song also
+     * comes with the same song on YouTube, when the server can look for it (see {@link #youTubeMatches}).
      */
     public TrackPreview preview(UserPrincipal user, String rawCode, String url) {
         authorizeAdding(user, rawCode);
         MusicLink link = resolve(url);
         if (!link.playable()) {
-            return new TrackPreview(link.provider(), link.url(), false, link.unplayableReason(), null, null, null);
+            return new TrackPreview(link.provider(), link.url(), false, link.unplayableReason(), null, null, null,
+                    null);
         }
         Lookup lookup = metadata.lookup(link);
         String refusal = refusalFor(lookup);
         return new TrackPreview(link.provider(), link.url(), refusal == null, refusal,
-                lookup.details().title(), lookup.details().artist(), lookup.details().artworkUrl());
+                lookup.details().title(), lookup.details().artist(), lookup.details().artworkUrl(),
+                youTubeMatches(link, lookup));
+    }
+
+    /**
+     * YouTube videos of a Spotify song, which play in full for everyone (Spotify's player plays a
+     * 30-second preview to listeners not signed in to Spotify); null for any other link. Only for a song Spotify
+     * named: when Spotify could not be asked, its title is the stand-in "Spotify song", which is no
+     * song to search for.
+     */
+    private List<YouTubeMatch> youTubeMatches(MusicLink link, Lookup lookup) {
+        if (link.provider() != TrackProvider.SPOTIFY || lookup.status() != Status.FOUND) {
+            return null;
+        }
+        return youTube.forSpotifySong(link.providerId(), lookup.details().title());
     }
 
     /**

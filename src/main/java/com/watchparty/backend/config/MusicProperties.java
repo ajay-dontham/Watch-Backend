@@ -16,6 +16,11 @@ import java.time.Duration;
  *                         lossless track fits)
  * @param maxRoomBytes     the most a music room's uploaded songs may take up together (2 GB by
  *                         default), so one room cannot fill the disk every room shares
+ * @param youtubeApiKey    a YouTube Data API key, to find a Spotify song on YouTube (where it plays
+ *                         in full for everyone); empty: Spotify links are offered as they are
+ * @param youtubeSearchesPerDay the most YouTube searches the server makes in a day (YouTube allows a
+ *                         project 100, counted from midnight Pacific Time)
+ * @param youtubeMatchTtl  how long a Spotify song's YouTube matches are remembered
  */
 @Validated
 @ConfigurationProperties(prefix = "app.music")
@@ -24,6 +29,14 @@ public record MusicProperties(
         @DefaultValue("4s") Duration metadataTimeout,
         @DefaultValue("24h") Duration metadataCacheTtl,
         @DefaultValue("524288000") @Min(1) long maxUploadBytes,
-        @DefaultValue("2147483648") @Min(1) long maxRoomBytes
+        @DefaultValue("2147483648") @Min(1) long maxRoomBytes,
+        @DefaultValue("") String youtubeApiKey,
+        @DefaultValue("90") @Min(0) @Max(10_000) int youtubeSearchesPerDay,
+        @DefaultValue("7d") Duration youtubeMatchTtl
 ) {
+
+    /** Whether Spotify songs are looked up on YouTube: only with a key. */
+    public boolean findsSpotifySongsOnYouTube() {
+        return youtubeApiKey != null && !youtubeApiKey.isBlank() && youtubeSearchesPerDay > 0;
+    }
 }

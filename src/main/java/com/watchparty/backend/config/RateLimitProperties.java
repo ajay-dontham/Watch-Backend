@@ -10,9 +10,9 @@ import java.time.Duration;
  * How often one client may do things. Each limit is written as {@code <count>/<period>}, for example
  * {@code 10/1m}: at most 10 times per minute.
  * <p>
- * Limits on signing in count per client address, because nobody is signed in yet; the others count
- * per signed-in user or guest. Behind a reverse proxy, set {@code server.forward-headers-strategy}
- * so the address is the visitor's and not the proxy's.
+ * Limits on signing in and on room previews count per client address, because nobody is signed in
+ * yet; the others count per signed-in user or guest. Behind a reverse proxy, set
+ * {@code server.forward-headers-strategy} so the address is the visitor's and not the proxy's.
  *
  * @param enabled    false switches every limit off (tests do this)
  * @param signIn     sign-in attempts, per address and also per email address tried
@@ -21,6 +21,8 @@ import java.time.Duration;
  * @param refresh    session refreshes (every page load makes one)
  * @param createRoom rooms created
  * @param joinRoom   rooms joined; this is also what limits guessing room codes
+ * @param roomPreview rooms looked up by code before joining (public, so per address); a code that
+ *                    does not exist also counts against {@code unknownRoom}
  * @param setVideo   videos chosen by link
  * @param upload     videos uploaded (a chunked upload counts once, when it starts)
  * @param uploadChunk pieces of chunked uploads sent (a 2 GB video is 256 of them)
@@ -44,6 +46,7 @@ public record RateLimitProperties(
         @DefaultValue("120/1m") Limit refresh,
         @DefaultValue("10/1m") Limit createRoom,
         @DefaultValue("30/1m") Limit joinRoom,
+        @DefaultValue("30/1m") Limit roomPreview,
         @DefaultValue("20/1m") Limit setVideo,
         @DefaultValue("5/10m") Limit upload,
         @DefaultValue("600/1m") Limit uploadChunk,

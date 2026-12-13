@@ -45,6 +45,11 @@ services:
       - key: CORS_ALLOWED_ORIGINS
         sync: false
 
+      # -- YouTube Data API key: finds a Spotify song on YouTube, where everyone hears all of it.
+      #    Free from Google Cloud (YouTube Data API v3). Left empty, Spotify links play as before --
+      - key: YOUTUBE_API_KEY
+        sync: false
+
       # -- Sign-in cookie --
       - key: SESSION_COOKIE_SECURE
         value: "true"

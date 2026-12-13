@@ -38,6 +38,10 @@ public class SecurityConfig {
                         // Uploaded songs: the same, for an <audio> element
                         .requestMatchers(HttpMethod.GET, "/api/rooms/*/music/file/*").permitAll()
                         .requestMatchers(HttpMethod.HEAD, "/api/rooms/*/music/file/*").permitAll()
+                        // Which room a code opens, for the sign-in and join pages before anyone has a
+                        // token: its name, host and what is on, never who else is in it. Limited per
+                        // address (RoomController)
+                        .requestMatchers(HttpMethod.GET, "/api/rooms/*/preview").permitAll()
                         // The address itself: a note that the API is running (HomeController)
                         .requestMatchers(HttpMethod.GET, "/").permitAll()
                         // /error must be public, otherwise unexpected errors (500) are reported as 401

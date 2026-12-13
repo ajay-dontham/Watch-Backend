@@ -1,6 +1,7 @@
 package com.watchparty.backend.controller;
 
 import com.watchparty.backend.dto.CreateRoomRequest;
+import com.watchparty.backend.dto.RoomPreview;
 import com.watchparty.backend.dto.RoomResponse;
 import com.watchparty.backend.dto.SetVideoRequest;
 import com.watchparty.backend.dto.UploadChunkResponse;
@@ -15,6 +16,7 @@ import com.watchparty.backend.service.ChunkedUploadService;
 import com.watchparty.backend.service.PlaybackService;
 import com.watchparty.backend.service.PlaybackService.UploadAuthorization;
 import com.watchparty.backend.service.RateLimiter;
+import com.watchparty.backend.service.RoomPreviewService;
 import com.watchparty.backend.service.RoomService;
 import com.watchparty.backend.storage.MediaStorage.StoredVideo;
 
@@ -46,8 +48,8 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /**
- * Watch party rooms. Every endpoint except video streaming needs a Bearer token: a registered
- * user's token from /api/auth/login or a guest token from /api/auth/guest.
+ * Watch party rooms. Every endpoint except a room's preview and video streaming needs a Bearer token:
+ * a registered user's token from /api/auth/login or a guest token from /api/auth/guest.
  * Live updates (playback sync, chat, room events) go over the WebSocket at /ws.
  */
 @RestController
@@ -57,13 +59,15 @@ public class RoomController {
     private static final String TOO_MANY_UNKNOWN_ROOMS = "Too many room codes that do not exist. Check the code and try again later.";
 
     private final RoomService roomService;
+    private final RoomPreviewService previews;
     private final PlaybackService playbackService;
     private final ChunkedUploadService uploads;
     private final RateLimiter rateLimiter;
 
-    public RoomController(RoomService roomService, PlaybackService playbackService, ChunkedUploadService uploads,
-                          RateLimiter rateLimiter) {
+    public RoomController(RoomService roomService, RoomPreviewService previews, PlaybackService playbackService,
+                          ChunkedUploadService uploads, RateLimiter rateLimiter) {
         this.roomService = roomService;
+        this.previews = previews;
         this.playbackService = playbackService;
         this.uploads = uploads;
         this.rateLimiter = rateLimiter;
@@ -95,6 +99,19 @@ public class RoomController {
     public RoomResponse get(@AuthenticationPrincipal UserPrincipal principal, @PathVariable String code,
                             HttpServletRequest http) {
         return lookingUp(http, () -> roomService.getRoom(principal, code));
+    }
+
+    /**
+     * Which room a code opens, before joining it: its name, kind, host, how many are in it and what
+     * is on (see {@link RoomPreviewService}). Public: the sign-in and join pages ask before anyone has
+     * a token. So it is limited per client address, and a code that does not exist counts against the
+     * same limit as joining one: previews cannot find rooms faster than joining can.
+     */
+    @GetMapping("/{code}/preview")
+    public RoomPreview preview(@PathVariable String code, HttpServletRequest http) {
+        rateLimiter.check(rateLimiter.limits().roomPreview(), "room-preview", http.getRemoteAddr(),
+                "You are looking up rooms too quickly.");
+        return lookingUp(http, () -> previews.preview(code));
     }
 
     @PostMapping("/{code}/leave")
