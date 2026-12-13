@@ -1,8 +1,14 @@
 package com.watchparty.backend;
 
+import com.watchparty.backend.service.OEmbedClient;
+
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -10,10 +16,13 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.messaging.simp.stomp.StompSession;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -28,9 +37,46 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RoomPlaybackIntegrationTest extends AbstractRoomIntegrationTest {
 
     private static final String VIDEO_URL = "https://cdn.example.com/movies/big-buck-bunny.mp4";
+    private static final String BUNNY_ON_YOUTUBE = "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film";
+
+    /** YouTube's oEmbed endpoint: a video's title, or no answer (unreachable, or too slow). */
+    static class FakeOEmbed implements OEmbedClient {
+        final List<URI> asked = new CopyOnWriteArrayList<>();
+
+        @Override
+        public Optional<Answer> fetch(URI endpoint) {
+            asked.add(endpoint);
+            if (endpoint.toString().contains("DOWN0000000")) {
+                return Optional.empty();
+            }
+            return Optional.of(new Answer(200, BUNNY_ON_YOUTUBE, "Blender",
+                    "https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg"));
+        }
+    }
+
+    @TestConfiguration
+    static class FakeProvider {
+        @Bean
+        @Primary
+        FakeOEmbed fakeOEmbed() {
+            return new FakeOEmbed();
+        }
+    }
+
+    @Autowired
+    private FakeOEmbed oEmbed;
 
     @Autowired
     private StringRedisTemplate redis;
+
+    @BeforeEach
+    void forgetVideoTitles() {
+        oEmbed.asked.clear();
+        var keys = redis.keys("music:meta:*");
+        if (keys != null && !keys.isEmpty()) {
+            redis.delete(keys);
+        }
+    }
 
     @Test
     void choosingAVideoAndPlaybackCommandsAreSynchronizedForEveryone() throws Exception {
@@ -257,6 +303,42 @@ class RoomPlaybackIntegrationTest extends AbstractRoomIntegrationTest {
                 .as("unknown room").isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(exchange(HttpMethod.PUT, videoPath, null, video).getStatusCode())
                 .as("no token").isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        leaveRoom(host.token(), code);
+    }
+
+    @Test
+    void aLinkChosenWithoutATitleGetsTheVideosOwn() {
+        Guest host = guest("Host");
+        String code = createRoom(host.token());
+        String videoPath = "/api/rooms/" + code + "/video";
+
+        // A YouTube video: its title on YouTube, asked once and remembered
+        assertThat(source(put(videoPath, host.token(), Map.of("url", "https://youtu.be/aqz-KE-bpKQ"))))
+                .containsEntry("title", BUNNY_ON_YOUTUBE);
+        put(videoPath, host.token(), Map.of("url", "https://www.youtube.com/watch?v=aqz-KE-bpKQ"));
+        assertThat(oEmbed.asked).hasSize(1);
+        assertThat(oEmbed.asked.get(0).toString()).startsWith("https://www.youtube.com/oembed?");
+
+        // A title given is kept, and nobody is asked
+        assertThat(source(put(videoPath, host.token(),
+                Map.of("url", "https://youtu.be/dQw4w9WgXcQ", "title", "Our film"))))
+                .containsEntry("title", "Our film");
+        assertThat(oEmbed.asked).hasSize(1);
+
+        // YouTube not answering: still named
+        assertThat(source(put(videoPath, host.token(), Map.of("url", "https://youtu.be/DOWN0000000"))))
+                .containsEntry("title", "YouTube video");
+
+        // A file: its name
+        assertThat(source(put(videoPath, host.token(),
+                Map.of("url", "https://cdn.example.com/films/Holiday%20trip.mp4"))))
+                .containsEntry("title", "Holiday trip");
+
+        // A stream's playlist is named the same for every stream: no title
+        assertThat(source(put(videoPath, host.token(),
+                Map.of("url", "https://streams.example.com/live/master.m3u8"))))
+                .doesNotContainKey("title");
 
         leaveRoom(host.token(), code);
     }

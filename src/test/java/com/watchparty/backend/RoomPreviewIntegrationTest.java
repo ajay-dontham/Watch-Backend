@@ -118,8 +118,12 @@ class RoomPreviewIntegrationTest extends AbstractRoomIntegrationTest {
                 Map.of("url", "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "title", "Big Buck Bunny"));
         assertThat(preview(code).json()).containsEntry("nowPlaying", Map.of("title", "Big Buck Bunny"));
 
-        // Chosen without a title: nothing to show
+        // Chosen without a title: the file's name
         put("/api/rooms/" + code + "/video", host.token(), Map.of("url", "https://cdn.example.com/films/clip.mp4"));
+        assertThat(preview(code).json()).containsEntry("nowPlaying", Map.of("title", "clip"));
+
+        // A stream whose file name says nothing about it: nothing to show
+        put("/api/rooms/" + code + "/video", host.token(), Map.of("url", "https://cdn.example.com/live/master.m3u8"));
         assertThat(preview(code).json()).containsEntry("nowPlaying", null);
     }
 

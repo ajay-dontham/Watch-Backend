@@ -10,6 +10,7 @@ import com.watchparty.backend.model.PlaybackState;
 import com.watchparty.backend.model.Room;
 import com.watchparty.backend.model.RoomCode;
 import com.watchparty.backend.model.RoomType;
+import com.watchparty.backend.model.TrackProvider;
 import com.watchparty.backend.model.VideoFileFormat;
 import com.watchparty.backend.model.VideoSource;
 import com.watchparty.backend.model.VideoSourceType;
@@ -17,6 +18,7 @@ import com.watchparty.backend.repository.PlaybackRepository;
 import com.watchparty.backend.repository.PlaybackRepository.PlaybackUpdate;
 import com.watchparty.backend.repository.RoomRepository;
 import com.watchparty.backend.security.UserPrincipal;
+import com.watchparty.backend.service.MusicLinkResolver.MusicLink;
 import com.watchparty.backend.storage.MediaStorage;
 import com.watchparty.backend.storage.MediaStorage.SpaceReservation;
 import com.watchparty.backend.storage.MediaStorage.StoredVideo;
@@ -34,7 +36,9 @@ import org.springframework.web.server.ResponseStatusException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -59,6 +63,9 @@ public class PlaybackService {
     static final String UNSUPPORTED_FILE = "Unsupported file. Upload an MP4, M4V, MOV, WebM, MKV or OGV video";
     static final int MAX_TITLE_LENGTH = 200;
     private static final String FILE_PATH = "/video/file/";
+    // The file names streaming servers give every stream's playlist: they say nothing about the video
+    private static final Set<String> GENERIC_STREAM_NAMES = Set.of("master", "index", "playlist", "manifest",
+            "chunklist", "prog_index", "stream", "live", "main", "media", "video");
 
     private final Logger log = LoggerFactory.getLogger(PlaybackService.class);
 
@@ -68,6 +75,7 @@ public class PlaybackService {
     private final RoomEventPublisher events;
     private final RoomProperties properties;
     private final UploadProperties uploadProperties;
+    private final TrackMetadataService trackMetadata;
 
     // Changing a room's video (select the new one, delete the one it replaces) happens one change at a
     // time per room. Striped, so memory does not grow with the number of rooms there ever were.
@@ -75,13 +83,14 @@ public class PlaybackService {
 
     public PlaybackService(RoomRepository roomRepository, PlaybackRepository playbackRepository,
                            MediaStorage mediaStorage, RoomEventPublisher events, RoomProperties properties,
-                           UploadProperties uploadProperties) {
+                           UploadProperties uploadProperties, TrackMetadataService trackMetadata) {
         this.roomRepository = roomRepository;
         this.playbackRepository = playbackRepository;
         this.mediaStorage = mediaStorage;
         this.events = events;
         this.properties = properties;
         this.uploadProperties = uploadProperties;
+        this.trackMetadata = trackMetadata;
         for (int i = 0; i < videoChangeLocks.length; i++) {
             videoChangeLocks[i] = new ReentrantLock();
         }
@@ -97,7 +106,33 @@ public class PlaybackService {
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
         }
-        return changeVideo(code, source, null, user);
+        // Asked before the room's change lock is taken: a slow provider delays only this request
+        return changeVideo(code, titled(source), null, user);
+    }
+
+    /**
+     * A link chosen without a title gets one, so the room is not left watching a nameless video:
+     * a YouTube video's own title (YouTube's keyless oEmbed, cached like a song's details), or a
+     * file's name. A stream's generic file name ("master.m3u8") is no title: the video then has none.
+     */
+    private VideoSource titled(VideoSource source) {
+        if (source.title() != null) {
+            return source;
+        }
+        String title = switch (source.type()) {
+            // Not reachable or not found: "YouTube video", the provider's fallback
+            case YOUTUBE -> trackMetadata.lookup(
+                    new MusicLink(TrackProvider.YOUTUBE, source.url(), source.videoId(), null)).details().title();
+            case DIRECT_URL -> titleFromLink(source.url());
+            default -> null;
+        };
+        return title == null ? source : new VideoSource(source.type(), source.url(), source.videoId(), title);
+    }
+
+    /** A direct link's file name as a title ("…/Holiday%20trip.mp4" -> "Holiday trip"), unless it is generic. */
+    static String titleFromLink(String url) {
+        String name = TrackMetadataService.titleFromFile(url);
+        return name == null || GENERIC_STREAM_NAMES.contains(name.toLowerCase(Locale.ROOT)) ? null : name;
     }
 
     /** An uploaded video, for streaming. The room code and video id in the URL are the only key needed. */

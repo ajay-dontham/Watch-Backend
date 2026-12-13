@@ -159,7 +159,9 @@ class RoomUploadIntegrationTest extends AbstractRoomIntegrationTest {
         assertThat(download(first, null).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(download(second, null).getStatusCode()).isEqualTo(HttpStatus.OK);
 
-        put("/api/rooms/" + code + "/video", host.token(), Map.of("url", "https://youtu.be/dQw4w9WgXcQ"));
+        // (Titled, so the server has no reason to ask YouTube for one)
+        put("/api/rooms/" + code + "/video", host.token(),
+                Map.of("url", "https://youtu.be/dQw4w9WgXcQ", "title", "A YouTube video"));
         assertThat(download(second, null).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
 
         leaveRoom(host.token(), code);

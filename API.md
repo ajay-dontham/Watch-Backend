@@ -51,7 +51,7 @@ A registered user's session lasts 30 days and a guest's 12 hours; every refresh 
 | `GET /api/rooms/{code}` | none | Room (members only, otherwise `403`). `404` unknown code |
 | `GET /api/rooms/{code}/preview` | none, **no token needed** | RoomPreview: which room the code opens, before joining (below). `400` not a room code, `404` unknown code or closed room, `429` too many (section 5) |
 | `POST /api/rooms/{code}/leave` | none | `204`. If the host leaves, the room closes for everyone |
-| `PUT /api/rooms/{code}/video` | `{url, title?}` | PlaybackState. `400` unusable link, `403` not allowed, `409` a music room |
+| `PUT /api/rooms/{code}/video` | `{url, title?}` | PlaybackState. Without a `title`, the server finds one: a YouTube video's own (YouTube's oEmbed, cached; "YouTube video" when YouTube does not answer within 4 seconds), or a file link's name (`Holiday%20trip.mp4` → "Holiday trip"); a stream's generic playlist name (`master.m3u8`, `index.m3u8`…) gives none. `400` unusable link, `403` not allowed, `409` a music room |
 | `POST /api/rooms/{code}/video/upload` | multipart form: `file`, optional `title` | PlaybackState. `400` not a supported video, `403` not allowed, `413` too large |
 | `POST /api/rooms/{code}/video/upload/init` | `{filename, title?, size}` | `{uploadId, chunkSize, chunkCount}`: starts a chunked upload (below). `400` not a video name, `403` not allowed, `413` too large, `429` too many uploads in progress, `507` no disk space |
 | `PUT /api/rooms/{code}/video/upload/{uploadId}/chunks/{index}` | the chunk's bytes, `Content-Type: application/octet-stream` | `{index, uploadedChunks, uploadedBytes, playback}`; `playback` (the room's new PlaybackState) only from the chunk that completed the file. `400` wrong length or index, or not a video, `404` unknown upload, `411` no length |
@@ -94,8 +94,8 @@ Tide is playing · 3 listening") with `GET /api/rooms/{code}/preview`, which nee
 ```
 
 - `nowPlaying`: in a music room its current song, playing or paused (`artist` and `artworkUrl` when known; `provider`
-  as in section 2b); in a video room its video's `title`, when whoever chose the video gave one (an uploaded video has
-  its file's name). `null` when there is nothing to show.
+  as in section 2b); in a video room its video's `title` (given by whoever chose it, or found by the server: see
+  `PUT …/video`; an uploaded video has its file's name). `null` when there is nothing to show.
 - `participantCount`: everyone in the room, the host included, connected or not (until they leave or are removed for
   staying away).
 - It says what anyone about to join may see, nothing more: no one but the host is named, and there are no ids, no

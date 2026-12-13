@@ -5,7 +5,7 @@ import jakarta.validation.constraints.Size;
 
 /**
  * @param url   a direct video URL or a YouTube link; the type is detected automatically
- * @param title optional label shown to the room
+ * @param title optional label shown to the room; without one the server finds the video's own
  */
 public record SetVideoRequest(
 

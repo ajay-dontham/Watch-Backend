@@ -16,7 +16,8 @@ import java.util.regex.Pattern;
  * @param url     DIRECT_URL and YOUTUBE: the full video URL. UPLOAD: a path on this backend
  *                ({@code /api/rooms/{code}/video/file/{id}}), to be prefixed with the API's base URL
  * @param videoId YouTube video id (YOUTUBE only)
- * @param title   optional label chosen by whoever picked the video
+ * @param title   chosen by whoever picked the video; for a link chosen without one, the video's own
+ *                (YouTube's title, or the file's name: see PlaybackService), and none if neither says anything
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record VideoSource(VideoSourceType type, String url, String videoId, String title) {
